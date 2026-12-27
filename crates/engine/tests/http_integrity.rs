@@ -596,3 +596,60 @@ async fn expired_link_on_resume_preserves_unknown_size_partial_download_issue_70
     assert_eq!(std::fs::read(&done.save_path).unwrap(), *payload);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn etag_change_and_multinode_anchor_check_when_seg0_unstarted() {
+    let size = 512 * 1024usize;
+    let half = size / 2;
+    let v1 = Arc::new(data_bytes(size, 11));
+    let v2 = Arc::new(data_bytes(size, 12));
+    let same_content = Arc::new(AtomicBool::new(false));
+
+    let (d1, d2, sc) = (v1.clone(), v2.clone(), same_content.clone());
+    let port = serve_raw(Arc::new(move |req: &Req| {
+        let same = sc.load(Ordering::SeqCst);
+        let body = if same { &d1 } else { &d2 };
+        let etag = if same { "\"node1\"" } else { "\"v2\"" };
+        let headers = vec![format!("ETag: {etag}"), "Accept-Ranges: bytes".into()];
+        let stale = req.if_range.as_deref().is_some_and(|ir| ir != etag);
+        match req.range {
+            Some((a, b)) if !stale && a < size => {
+                let b = b.unwrap_or(size - 1).min(size - 1);
+                let mut h = headers;
+                h.push(format!("Content-Range: bytes {a}-{b}/{size}"));
+                ("206 Partial Content".into(), h, body[a..=b].to_vec(), None)
+            }
+            _ => ("200 OK".into(), headers, body.to_vec(), None),
+        }
+    }))
+    .await;
+
+    // 1) Segment 0 is completely unstarted (`pos == 0`), Segment 1 already wrote 256 bytes of v1,
+    //    and the server now serves v2 at the same size with a new ETag -> must fail with FileChanged.
+    let part_changed = temp_part("seg0-unstarted-changed", port);
+    let mut disk_v1 = vec![0u8; size];
+    disk_v1[half..half + 256].copy_from_slice(&v1[half..half + 256]);
+    std::fs::write(&part_changed, &disk_v1).unwrap();
+    let segs_changed: SegTable = Arc::new(Mutex::new(vec![
+        Segment::new(0, half as u64),
+        Segment { start: half as u64, pos: (half + 256) as u64, end: size as u64, active: false, on_disk: None, reserved: (half + 256) as u64 },
+    ]));
+    let j_changed = make_job(&format!("http://127.0.0.1:{port}/changed.bin"), size, &part_changed, 1, FileCheck::new(Some("\"v1\"".into()), None));
+    let err = http_download::run(shared(), j_changed, segs_changed, Arc::new(Progress::default()), CancellationToken::new()).await.unwrap_err();
+    assert!(format!("{err:#}").contains("changed since"), "unexpected error: {err:#}");
+    let _ = std::fs::remove_dir_all(part_changed.parent().unwrap());
+
+    // 2) Same layout (`seg0_done == 0`, Segment 1 wrote 256 bytes of v1), but server serves
+    //    identical bytes under a different node ETag -> anchor check verifies disk vs remote and completes.
+    same_content.store(true, Ordering::SeqCst);
+    let part_same = temp_part("seg0-unstarted-same", port);
+    std::fs::write(&part_same, &disk_v1).unwrap();
+    let segs_same: SegTable = Arc::new(Mutex::new(vec![
+        Segment::new(0, half as u64),
+        Segment { start: half as u64, pos: (half + 256) as u64, end: size as u64, active: false, on_disk: None, reserved: (half + 256) as u64 },
+    ]));
+    let j_same = make_job(&format!("http://127.0.0.1:{port}/same.bin"), size, &part_same, 1, FileCheck::new(Some("\"node0\"".into()), None));
+    http_download::run(shared(), j_same, segs_same, Arc::new(Progress::default()), CancellationToken::new()).await.unwrap();
+    assert_eq!(std::fs::read(&part_same).unwrap(), *v1);
+    let _ = std::fs::remove_dir_all(part_same.parent().unwrap());
+}

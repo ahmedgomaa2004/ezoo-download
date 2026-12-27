@@ -1021,10 +1021,14 @@ impl Worker {
                     if theirs.as_deref() == Some(ver) {
                         bail!("server did not accept the byte range (HTTP 200)");
                     }
-                    let (seg0_done, any_done) = {
+                    let (seg0_done, anchor) = {
                         let table = self.segs.lock_ok();
                         let s0 = table.iter().find(|s| s.start == 0).map(|s| s.done()).unwrap_or(0);
-                        (s0, segments::downloaded(&table) > 0)
+                        let anc = table
+                            .iter()
+                            .find(|s| s.done() > 0)
+                            .map(|s| (s.start, s.done().min(OVERLAP) as usize));
+                        (s0, anc)
                     };
                     if seg0_done > 0 {
                         let k = seg0_done.min(OVERLAP) as usize;
@@ -1033,8 +1037,37 @@ impl Worker {
                         if disk[..] != head[..] {
                             return Err(FileChanged.into());
                         }
-                    } else if any_done && back == 0 {
-                        return Err(FileChanged.into());
+                    } else if let Some((anchor_start, anchor_len)) = anchor {
+                        drop(resp);
+                        let anchor_end = anchor_start + anchor_len as u64 - 1;
+                        let rb = request(
+                            &crate::http::client_for(&self.shared.client(), &self.job.url),
+                            &self.job.url,
+                            &self.job.headers,
+                            &self.job.user_agent,
+                        )
+                        .header(RANGE, format!("bytes={anchor_start}-{anchor_end}"));
+                        let mut anchor_resp = match tokio::time::timeout(HEADERS_TIMEOUT, rb.send_ordered()).await {
+                            Ok(r) => r?,
+                            Err(_) => return Err(NetDrop("the server did not answer (timed out)").into()),
+                        };
+                        let astatus = anchor_resp.status();
+                        if astatus == StatusCode::TOO_MANY_REQUESTS {
+                            self.retry_after.store(retry_after_of(&anchor_resp).unwrap_or(0), Ordering::Relaxed);
+                            return Err(HttpStatus(429).into());
+                        }
+                        if astatus.is_client_error() || astatus.is_server_error() {
+                            return Err(HttpStatus(astatus.as_u16()).into());
+                        }
+                        if astatus != StatusCode::PARTIAL_CONTENT {
+                            return Err(FileChanged.into());
+                        }
+                        validate_partial_response(&anchor_resp, anchor_start, anchor_end, self.job.total_size, false)?;
+                        let remote = read_exact_stream(&mut anchor_resp, anchor_len).await?;
+                        let disk = read_at_async(&self.file, &self.io_permits, anchor_start, anchor_len).await?;
+                        if disk[..] != remote[..] {
+                            return Err(FileChanged.into());
+                        }
                     }
                     // each server of the site names it its own way: asked
                     // again without the name after byte-0 verification
