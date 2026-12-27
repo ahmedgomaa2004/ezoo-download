@@ -1,0 +1,654 @@
+//! Regression tests for HLS reliability (#39, #40, #41, #42, #69 Part 3):
+//! - Saved-segment identity validation on resume
+//! - Multiple EXT-X-MAP & strict Content-Range / 200 fallback for byte ranges
+//! - Streaming resource limits (playlist, key, init map, media segment)
+//! - Header/body timeouts and cancellation during every fetch phase
+//! - Streaming AES-128 decryption & redirect-relative URL resolution
+
+use cbc::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use swiftget_engine::hls::{self, HlsJob, HlsLimits};
+use swiftget_engine::http::{build_client_with, Progress, ProxyConfig, Shared};
+use swiftget_engine::limiter::SpeedLimiter;
+use swiftget_engine::RequestHeaders;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Default)]
+struct HlsReq {
+    path: String,
+    range: Option<(usize, Option<usize>)>,
+}
+
+enum HlsResp {
+    Static {
+        status: String,
+        headers: Vec<String>,
+        body: Vec<u8>,
+        chunk_size: Option<usize>,
+        delay_before_head: Duration,
+        stall_after: Option<usize>,
+    },
+    HangHead,
+}
+
+impl HlsResp {
+    fn ok(body: Vec<u8>) -> Self {
+        Self::Static {
+            status: "200 OK".into(),
+            headers: vec![],
+            body,
+            chunk_size: None,
+            delay_before_head: Duration::ZERO,
+            stall_after: None,
+        }
+    }
+    fn with_headers(mut self, extra: Vec<String>) -> Self {
+        if let Self::Static { headers, .. } = &mut self {
+            headers.extend(extra);
+        }
+        self
+    }
+}
+
+async fn serve_hls(handler: Arc<dyn Fn(&HlsReq) -> HlsResp + Send + Sync>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = sock.into_split();
+                let mut r = BufReader::new(r);
+                let mut req = HlsReq::default();
+                let mut first = true;
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).await.unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if first {
+                        req.path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                        first = false;
+                        continue;
+                    }
+                    if let Some(v) = line.trim_end().to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        if let Some((a, b)) = v.split_once('-') {
+                            req.range = a.parse().ok().map(|a| (a, b.parse().ok()));
+                        }
+                    }
+                }
+                match handler(&req) {
+                    HlsResp::HangHead => {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                    HlsResp::Static {
+                        status,
+                        headers,
+                        body,
+                        chunk_size,
+                        delay_before_head,
+                        stall_after,
+                    } => {
+                        if !delay_before_head.is_zero() {
+                            tokio::time::sleep(delay_before_head).await;
+                        }
+                        let mut has_cl = headers.iter().any(|h| h.to_ascii_lowercase().starts_with("content-length:"));
+                        let use_chunked = chunk_size.is_some() && !has_cl;
+                        let mut head = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
+                        for h in &headers {
+                            head.push_str(h);
+                            head.push_str("\r\n");
+                        }
+                        if !has_cl && !use_chunked {
+                            head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+                            has_cl = true;
+                        }
+                        if use_chunked {
+                            head.push_str("Transfer-Encoding: chunked\r\n");
+                        }
+                        let _ = has_cl;
+                        head.push_str("\r\n");
+                        if w.write_all(head.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let step = chunk_size.unwrap_or_else(|| body.len().max(1));
+                        let mut sent = 0usize;
+                        for chunk in body.chunks(step) {
+                            if use_chunked {
+                                let frame = format!("{:x}\r\n", chunk.len());
+                                if w.write_all(frame.as_bytes()).await.is_err()
+                                    || w.write_all(chunk).await.is_err()
+                                    || w.write_all(b"\r\n").await.is_err()
+                                {
+                                    return;
+                                }
+                            } else if w.write_all(chunk).await.is_err() {
+                                return;
+                            }
+                            sent += chunk.len();
+                            if stall_after.is_some_and(|n| sent >= n) {
+                                tokio::time::sleep(Duration::from_secs(60)).await;
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        if use_chunked {
+                            let _ = w.write_all(b"0\r\n\r\n").await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+fn shared() -> Arc<Shared> {
+    Arc::new(Shared::new(build_client_with(&ProxyConfig::default()).unwrap(), SpeedLimiter::new(0)))
+}
+
+fn job(url: &str, dir: &std::path::Path) -> HlsJob {
+    HlsJob {
+        url: url.to_string(),
+        headers: RequestHeaders::default(),
+        user_agent: "test".into(),
+        output: dir.join("out.mp4"),
+        temp_dir: dir.join("parts"),
+        connections: 3,
+        retries: 0,
+        limiter: Arc::new(SpeedLimiter::new(0)),
+        clip: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_resume_reuses_verified_segments_and_invalidates_changed_or_unverified() {
+    #[derive(Clone, Copy)]
+    enum PlaylistState {
+        V1,
+        V2ChangedUrl,
+        V2Reordered,
+    }
+    let state = Arc::new(Mutex::new(PlaylistState::V1));
+    let fail_seg1 = Arc::new(Mutex::new(true));
+    let seg_hits: Arc<Mutex<HashMap<String, u32>>> = Arc::new(Mutex::new(HashMap::new()));
+
+    let (st, fs1, hits) = (state.clone(), fail_seg1.clone(), seg_hits.clone());
+    let port = serve_hls(Arc::new(move |req: &HlsReq| {
+        let cur = *st.lock().unwrap();
+        match req.path.as_str() {
+            "/list.m3u8" => {
+                let body = match cur {
+                    PlaylistState::V1 => "#EXTM3U\n#EXTINF:4,\n/s0_v1.ts\n#EXTINF:4,\n/s1_v1.ts\n#EXT-X-ENDLIST\n",
+                    PlaylistState::V2ChangedUrl => "#EXTM3U\n#EXTINF:4,\n/s0_v1.ts\n#EXTINF:4,\n/s1_v2.ts\n#EXT-X-ENDLIST\n",
+                    PlaylistState::V2Reordered => "#EXTM3U\n#EXTINF:4,\n/s1_v2.ts\n#EXTINF:4,\n/s0_v1.ts\n#EXT-X-ENDLIST\n",
+                };
+                HlsResp::ok(body.as_bytes().to_vec())
+            }
+            p if p.starts_with("/s") => {
+                *hits.lock().unwrap().entry(p.to_string()).or_default() += 1;
+                if p == "/s1_v1.ts" && *fs1.lock().unwrap() {
+                    return HlsResp::Static {
+                        status: "500 Internal Server Error".into(),
+                        headers: vec![],
+                        body: vec![],
+                        chunk_size: None,
+                        delay_before_head: Duration::ZERO,
+                        stall_after: None,
+                    };
+                }
+                HlsResp::ok(format!("DATA:{p}|").into_bytes())
+            }
+            _ => HlsResp::Static {
+                status: "404 Not Found".into(),
+                headers: vec![],
+                body: vec![],
+                chunk_size: None,
+                delay_before_head: Duration::ZERO,
+                stall_after: None,
+            },
+        }
+    }))
+    .await;
+
+    let dir = std::env::temp_dir().join(format!("ezoo-hls-resume-{}-{port}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut j = job(&format!("http://127.0.0.1:{port}/list.m3u8"), &dir);
+    j.connections = 1; // deterministic order: segment 0 completes before segment 1 fails
+
+    // Run 1: s0_v1 succeeds (writes 000000.part + .meta), s1_v1 fails -> resume state left on disk
+    assert!(hls::run(shared(), j.clone(), Arc::new(Progress::default()), CancellationToken::new()).await.is_err());
+    assert_eq!(seg_hits.lock().unwrap().get("/s0_v1.ts").copied(), Some(1));
+    assert!(dir.join("parts/000000.part").exists());
+    assert!(dir.join("parts/000000.meta").exists());
+
+    // Run 2 (same playlist, s1 fixed): s0_v1 MUST be reused without re-fetching!
+    *fail_seg1.lock().unwrap() = false;
+    let out_reuse = dir.join("out_reuse.mp4");
+    let mut j2 = HlsJob { output: out_reuse.clone(), ..j.clone() };
+    j2.temp_dir = dir.join("parts_keep");
+    // Copy parts dir to keep original for subsequent subtests too
+    std::fs::create_dir_all(&j2.temp_dir).unwrap();
+    std::fs::copy(dir.join("parts/000000.part"), j2.temp_dir.join("000000.part")).unwrap();
+    std::fs::copy(dir.join("parts/000000.meta"), j2.temp_dir.join("000000.meta")).unwrap();
+    hls::run(shared(), j2, Arc::new(Progress::default()), CancellationToken::new()).await.unwrap();
+    assert_eq!(seg_hits.lock().unwrap().get("/s0_v1.ts").copied(), Some(1), "unchanged verified segment must be reused");
+    assert_eq!(std::fs::read(&out_reuse).unwrap(), b"DATA:/s0_v1.ts|DATA:/s1_v1.ts|");
+
+    // Run 3: remove .meta from 000000.part -> orphan .part without .meta MUST NOT be trusted/reused!
+    std::fs::remove_file(dir.join("parts/000000.meta")).unwrap();
+    hls::run(shared(), HlsJob { output: dir.join("out_nometa.mp4"), ..j.clone() }, Arc::new(Progress::default()), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(seg_hits.lock().unwrap().get("/s0_v1.ts").copied(), Some(2), "orphan .part without .meta must redownload");
+
+    // Run 4: plant stale segment from V1 and switch playlist to V2ChangedUrl (index 1 url changed) & V2Reordered
+    *state.lock().unwrap() = PlaylistState::V1;
+    *fail_seg1.lock().unwrap() = true;
+    assert!(hls::run(shared(), j.clone(), Arc::new(Progress::default()), CancellationToken::new()).await.is_err());
+    // Also place fake stale 000001.part with old s1_v1 content & wrong/missing meta
+    std::fs::write(dir.join("parts/000001.part"), b"STALE").unwrap();
+    *state.lock().unwrap() = PlaylistState::V2ChangedUrl;
+    let out_v2 = dir.join("out_v2.mp4");
+    hls::run(shared(), HlsJob { output: out_v2.clone(), ..j.clone() }, Arc::new(Progress::default()), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&out_v2).unwrap(), b"DATA:/s0_v1.ts|DATA:/s1_v2.ts|");
+
+    // Reordered playlist: pre-seed 000000/000001 from V2ChangedUrl and reorder -> neither index matches!
+    std::fs::create_dir_all(dir.join("parts")).unwrap();
+    std::fs::write(dir.join("parts/000000.part"), b"STALE0").unwrap();
+    std::fs::write(dir.join("parts/000001.part"), b"STALE1").unwrap();
+    *state.lock().unwrap() = PlaylistState::V2Reordered;
+    let out_reord = dir.join("out_reord.mp4");
+    hls::run(shared(), HlsJob { output: out_reord.clone(), ..j }, Arc::new(Progress::default()), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&out_reord).unwrap(), b"DATA:/s1_v2.ts|DATA:/s0_v1.ts|");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_multiple_ext_x_map_and_clip_selects_matching_map() {
+    let init_blob = b"INIT1_AAAINIT2_BBBBBB".to_vec(); // [0..9) = INIT1_AAA, [9..21) = INIT2_BBBBBB
+    let ib = init_blob.clone();
+    let port = serve_hls(Arc::new(move |req: &HlsReq| match req.path.as_str() {
+        "/list.m3u8" => HlsResp::ok(
+            concat!(
+                "#EXTM3U\n",
+                "#EXT-X-MAP:URI=\"/inits.mp4\",BYTERANGE=\"9@0\"\n",
+                "#EXTINF:4.0,\n/s0.m4s\n",
+                "#EXTINF:4.0,\n/s1.m4s\n",
+                "#EXT-X-MAP:URI=\"/inits.mp4\",BYTERANGE=\"12@9\"\n",
+                "#EXTINF:4.0,\n/s2.m4s\n",
+                "#EXT-X-ENDLIST\n"
+            )
+            .as_bytes()
+            .to_vec(),
+        ),
+        "/inits.mp4" => {
+            let (a, b) = req.range.map(|(a, b)| (a, b.unwrap_or(ib.len() - 1))).unwrap();
+            HlsResp::Static {
+                status: "206 Partial Content".into(),
+                headers: vec![format!("Content-Range: bytes {a}-{b}/{}", ib.len())],
+                body: ib[a..=b].to_vec(),
+                chunk_size: None,
+                delay_before_head: Duration::ZERO,
+                stall_after: None,
+            }
+        }
+        "/s0.m4s" => HlsResp::ok(b"[S0]".to_vec()),
+        "/s1.m4s" => HlsResp::ok(b"[S1]".to_vec()),
+        "/s2.m4s" => HlsResp::ok(b"[S2]".to_vec()),
+        _ => HlsResp::Static {
+            status: "404 Not Found".into(),
+            headers: vec![],
+            body: vec![],
+            chunk_size: None,
+            delay_before_head: Duration::ZERO,
+            stall_after: None,
+        },
+    }))
+    .await;
+
+    let dir = std::env::temp_dir().join(format!("ezoo-hls-multimap-{}-{port}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Full download: emits init1 once before s0+s1, then init2 before s2
+    let full = job(&format!("http://127.0.0.1:{port}/list.m3u8"), &dir);
+    hls::run(shared(), full.clone(), Arc::new(Progress::default()), CancellationToken::new()).await.unwrap();
+    assert_eq!(std::fs::read(&full.output).unwrap(), b"INIT1_AAA[S0][S1]INIT2_BBBBBB[S2]");
+
+    // Clip touching only s2 (8.5s .. 11.5s): emits ONLY init2 + s2
+    let mut clipped = job(&format!("http://127.0.0.1:{port}/list.m3u8"), &dir);
+    clipped.output = dir.join("clip.mp4");
+    clipped.clip = Some((8.5, 11.5));
+    hls::run(shared(), clipped.clone(), Arc::new(Progress::default()), CancellationToken::new()).await.unwrap();
+    assert_eq!(std::fs::read(&clipped.output).unwrap(), b"INIT2_BBBBBB[S2]");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hls_byte_range_strict_content_range_and_200_fallback() {
+    let media = b"0123456789ABCDEF".to_vec();
+    let m1 = media.clone();
+    let port = serve_hls(Arc::new(move |req: &HlsReq| match req.path.as_str() {
+        "/missing-cr.m3u8" => HlsResp::ok(b"#EXTM3U\n#EXTINF:4,\n#EXT-X-BYTERANGE:4@2\n/missing-cr.bin\n#EXT-X-ENDLIST\n".to_vec()),
+        "/missing-cr.bin" => HlsResp::Static {
+            status: "206 Partial Content".into(),
+            headers: vec![],
+            body: m1[2..6].to_vec(),
+            chunk_size: None,
+            delay_before_head: Duration::ZERO,
+            stall_after: None,
+        },
+        "/wrong-start.m3u8" => HlsResp::ok(b"#EXTM3U\n#EXTINF:4,\n#EXT-X-BYTERANGE:4@2\n/wrong-start.bin\n#EXT-X-ENDLIST\n".to_vec()),
+        "/wrong-start.bin" => HlsResp::Static {
+            status: "206 Partial Content".into(),
+            headers: vec![format!("Content-Range: bytes 0-3/{}", m1.len())],
+            body: m1[0..4].to_vec(),
+            chunk_size: None,
+            delay_before_head: Duration::ZERO,
+            stall_after: None,
+        },
+        "/wrong-end.m3u8" => HlsResp::ok(b"#EXTM3U\n#EXTINF:4,\n#EXT-X-BYTERANGE:4@2\n/wrong-end.bin\n#EXT-X-ENDLIST\n".to_vec()),
+        "/wrong-end.bin" => HlsResp::Static {
+            status: "206 Partial Content".into(),
+            headers: vec![format!("Content-Range: bytes 2-4/{}", m1.len())],
+            body: m1[2..5].to_vec(),
+            chunk_size: None,
+            delay_before_head: Duration::ZERO,
+            stall_after: None,
+        },
+        "/200-ok.m3u8" => HlsResp::ok(b"#EXTM3U\n#EXTINF:4,\n#EXT-X-BYTERANGE:5@4\n/full200.bin\n#EXT-X-ENDLIST\n".to_vec()),
+        "/full200.bin" => HlsResp::Static {
+            status: "200 OK".into(),
+            headers: vec![],
+            body: m1.clone(),
+            chunk_size: Some(3),
+            delay_before_head: Duration::ZERO,
+            stall_after: None,
+        },
+        "/200-short.m3u8" => HlsResp::ok(b"#EXTM3U\n#EXTINF:4,\n#EXT-X-BYTERANGE:5@4\n/short200.bin\n#EXT-X-ENDLIST\n".to_vec()),
+        "/short200.bin" => HlsResp::ok(m1[..6].to_vec()),
+        _ => HlsResp::ok(vec![]),
+    }))
+    .await;
+
+    let dir = std::env::temp_dir().join(format!("ezoo-hls-br-{}-{port}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    for bad in ["/missing-cr.m3u8", "/wrong-start.m3u8", "/wrong-end.m3u8", "/200-short.m3u8"] {
+        let j = job(&format!("http://127.0.0.1:{port}{bad}"), &dir);
+        assert!(hls::run(shared(), j, Arc::new(Progress::default()), CancellationToken::new()).await.is_err(), "{bad} must fail");
+    }
+
+    // Bounded 200 OK fallback slices exact byte range [4..9) = "45678"
+    let ok_job = job(&format!("http://127.0.0.1:{port}/200-ok.m3u8"), &dir);
+    hls::run(shared(), ok_job.clone(), Arc::new(Progress::default()), CancellationToken::new()).await.unwrap();
+    assert_eq!(std::fs::read(&ok_job.output).unwrap(), b"45678");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hls_enforces_streaming_size_limits_for_playlist_key_init_and_segment() {
+    let port = serve_hls(Arc::new(move |req: &HlsReq| match req.path.as_str() {
+        "/big-list.m3u8" => HlsResp::Static {
+            status: "200 OK".into(),
+            headers: vec![],
+            body: format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n{}\n#EXT-X-ENDLIST\n", "#".repeat(2000)).into_bytes(),
+            chunk_size: Some(256), // chunked without Content-Length!
+            delay_before_head: Duration::ZERO,
+            stall_after: None,
+        },
+        "/bad-key.m3u8" => HlsResp::ok(b"#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"/k\"\n#EXTINF:4,\n/s\n#EXT-X-ENDLIST\n".to_vec()),
+        "/k" => HlsResp::ok(vec![0u8; 32]), // valid-sized key limit is >16, must still reject !=16 AND oversized key
+        "/big-key.m3u8" => HlsResp::ok(b"#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"/kb\"\n#EXTINF:4,\n/s\n#EXT-X-ENDLIST\n".to_vec()),
+        "/kb" => HlsResp::Static {
+            status: "200 OK".into(),
+            headers: vec![],
+            body: vec![1u8; 4096],
+            chunk_size: Some(512),
+            delay_before_head: Duration::ZERO,
+            stall_after: None,
+        },
+        "/big-init.m3u8" => HlsResp::ok(b"#EXTM3U\n#EXT-X-MAP:URI=\"/init\"\n#EXTINF:4,\n/s\n#EXT-X-ENDLIST\n".to_vec()),
+        "/init" => HlsResp::Static {
+            status: "200 OK".into(),
+            headers: vec![],
+            body: vec![2u8; 4096],
+            chunk_size: Some(512),
+            delay_before_head: Duration::ZERO,
+            stall_after: None,
+        },
+        "/big-seg.m3u8" => HlsResp::ok(b"#EXTM3U\n#EXTINF:4,\n/seg\n#EXT-X-ENDLIST\n".to_vec()),
+        "/seg" => HlsResp::Static {
+            status: "200 OK".into(),
+            headers: vec![],
+            body: vec![3u8; 4096],
+            chunk_size: Some(256), // streamed chunked without Content-Length
+            delay_before_head: Duration::ZERO,
+            stall_after: None,
+        },
+        _ => HlsResp::ok(b"ok".to_vec()),
+    }))
+    .await;
+
+    let limits = HlsLimits {
+        headers_timeout: Duration::from_secs(2),
+        stall_timeout: Duration::from_secs(2),
+        max_playlist_bytes: 512,
+        max_key_bytes: 1024,
+        max_init_bytes: 1024,
+        max_segment_bytes: 1024,
+    };
+
+    let dir = std::env::temp_dir().join(format!("ezoo-hls-limits-{}-{port}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    for path in ["/big-list.m3u8", "/bad-key.m3u8", "/big-key.m3u8", "/big-init.m3u8", "/big-seg.m3u8"] {
+        let j = job(&format!("http://127.0.0.1:{port}{path}"), &dir);
+        assert!(
+            hls::run_with_limits(shared(), j.clone(), Arc::new(Progress::default()), CancellationToken::new(), limits)
+                .await
+                .is_err(),
+            "{path} must fail limit/key check"
+        );
+        assert!(!dir.join("parts/000000.tmp").exists(), "temp file must be cleaned on failure for {path}");
+        assert!(!dir.join("parts/000000.part").exists(), "oversized part must not exist for {path}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hls_timeouts_and_cancellation_during_playlist_key_init_and_segment() {
+    let port = serve_hls(Arc::new(move |req: &HlsReq| match req.path.as_str() {
+        "/hang-head.m3u8" => HlsResp::HangHead,
+        "/stall-body.m3u8" => HlsResp::Static {
+            status: "200 OK".into(),
+            headers: vec!["Content-Length: 200".into()],
+            body: b"#EXTM3U\n".to_vec(),
+            chunk_size: Some(8),
+            delay_before_head: Duration::ZERO,
+            stall_after: Some(8),
+        },
+        "/cancel-key.m3u8" => HlsResp::ok(b"#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"/hang\"\n#EXTINF:4,\n/s\n#EXT-X-ENDLIST\n".to_vec()),
+        "/cancel-init.m3u8" => HlsResp::ok(b"#EXTM3U\n#EXT-X-MAP:URI=\"/hang\"\n#EXTINF:4,\n/s\n#EXT-X-ENDLIST\n".to_vec()),
+        "/cancel-retry.m3u8" => HlsResp::ok(b"#EXTM3U\n#EXTINF:4,\n/fail\n#EXT-X-ENDLIST\n".to_vec()),
+        "/hang" => HlsResp::HangHead,
+        "/fail" => HlsResp::Static {
+            status: "503 Service Unavailable".into(),
+            headers: vec![],
+            body: vec![],
+            chunk_size: None,
+            delay_before_head: Duration::ZERO,
+            stall_after: None,
+        },
+        _ => HlsResp::ok(vec![]),
+    }))
+    .await;
+
+    let fast_limits = HlsLimits {
+        headers_timeout: Duration::from_millis(200),
+        stall_timeout: Duration::from_millis(200),
+        ..HlsLimits::default()
+    };
+
+    let dir = std::env::temp_dir().join(format!("ezoo-hls-to-cancel-{}-{port}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Header timeout & body stall timeout complete quickly (~200ms) instead of hanging
+    for path in ["/hang-head.m3u8", "/stall-body.m3u8"] {
+        let j = job(&format!("http://127.0.0.1:{port}{path}"), &dir);
+        let r = tokio::time::timeout(
+            Duration::from_secs(3),
+            hls::run_with_limits(shared(), j, Arc::new(Progress::default()), CancellationToken::new(), fast_limits),
+        )
+        .await
+        .expect("timeout did not fire in time");
+        assert!(r.is_err());
+    }
+
+    // Cancellation during playlist, key, init map, and worker retry backoff
+    for (path, retries) in [
+        ("/hang-head.m3u8", 0u32),
+        ("/cancel-key.m3u8", 0u32),
+        ("/cancel-init.m3u8", 0u32),
+        ("/cancel-retry.m3u8", 5u32),
+    ] {
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            c2.cancel();
+        });
+        let mut j = job(&format!("http://127.0.0.1:{port}{path}"), &dir);
+        j.retries = retries;
+        let err = tokio::time::timeout(Duration::from_secs(3), hls::run(shared(), j, Arc::new(Progress::default()), cancel))
+            .await
+            .expect("cancellation hung")
+            .unwrap_err();
+        assert!(err.is::<swiftget_engine::http_download::Cancelled>(), "expected Cancelled for {path}, got {err:#}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_streaming_aes128_decrypt_and_redirect_resolution() {
+    let key: [u8; 16] = [0x10; 16];
+    let iv_explicit: [u8; 16] = [0x22; 16];
+    let plain0: Vec<u8> = (0..500usize).map(|i| (i * 17 % 251) as u8).collect();
+    let plain1: Vec<u8> = (0..777usize).map(|i| (i * 31 % 241) as u8).collect();
+    let init_bytes = b"MP4INIT".to_vec();
+
+    let enc = |plain: &[u8], iv: &[u8; 16]| {
+        let mut ct = plain.to_vec();
+        let pad_len = ((plain.len() / 16) + 1) * 16;
+        ct.resize(pad_len, 0);
+        cbc::Encryptor::<aes::Aes128>::new_from_slices(&key, iv)
+            .unwrap()
+            .encrypt_padded_mut::<Pkcs7>(&mut ct, plain.len())
+            .unwrap();
+        ct
+    };
+
+    // Seq defaults to 5 -> implicit IV for seg1 is 5u128.to_be_bytes()
+    let ct0 = enc(&plain0, &iv_explicit);
+    let ct1 = enc(&plain1, &5u128.to_be_bytes());
+    let init_c = init_bytes.clone();
+
+    let port_holder = Arc::new(AtomicU32::new(0));
+    let ph = port_holder.clone();
+    let port = serve_hls(Arc::new(move |req: &HlsReq| {
+        let port = ph.load(Ordering::Relaxed);
+        match req.path.as_str() {
+            "/watch/entry.m3u8" => HlsResp::ok(vec![])
+                .with_headers(vec!["Location: /cdn/v1/master.m3u8".into()])
+                .set_status("302 Found"),
+            "/cdn/v1/master.m3u8" => HlsResp::ok(
+                b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1200000\nvariants/hd.m3u8\n".to_vec(),
+            ),
+            "/cdn/v1/variants/hd.m3u8" => HlsResp::ok(vec![])
+                .with_headers(vec!["Location: /media/hd/index.m3u8".into()])
+                .set_status("302 Found"),
+            "/media/hd/index.m3u8" => HlsResp::ok(
+                format!(
+                    "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:4\n#EXT-X-MAP:URI=\"init.bin\"\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x{}\n#EXTINF:4,\nseg0.ts\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:4,\nhttp://127.0.0.1:{port}/abs/seg1.ts\n#EXT-X-ENDLIST\n",
+                    iv_explicit.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                )
+                .into_bytes(),
+            ),
+            "/media/hd/init.bin" => HlsResp::ok(init_c.clone()),
+            "/media/hd/key.bin" => HlsResp::ok(key.to_vec()),
+            "/media/hd/seg0.ts" => HlsResp::Static {
+                status: "200 OK".into(),
+                headers: vec![],
+                body: ct0.clone(),
+                chunk_size: Some(13), // odd chunk size across AES blocks
+                delay_before_head: Duration::ZERO,
+                stall_after: None,
+            },
+            "/abs/seg1.ts" => HlsResp::Static {
+                status: "200 OK".into(),
+                headers: vec![],
+                body: ct1.clone(),
+                chunk_size: Some(13),
+                delay_before_head: Duration::ZERO,
+                stall_after: None,
+            },
+            _ => HlsResp::Static {
+                status: "404 Not Found".into(),
+                headers: vec![],
+                body: vec![],
+                chunk_size: None,
+                delay_before_head: Duration::ZERO,
+                stall_after: None,
+            },
+        }
+    }))
+    .await;
+    port_holder.store(port as u32, Ordering::Relaxed);
+
+    let dir = std::env::temp_dir().join(format!("ezoo-hls-aes-redir-{}-{port}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let j = job(&format!("http://127.0.0.1:{port}/watch/entry.m3u8"), &dir);
+    hls::run(shared(), j.clone(), Arc::new(Progress::default()), CancellationToken::new()).await.unwrap();
+
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&init_bytes);
+    expected.extend_from_slice(&plain0);
+    expected.extend_from_slice(&plain1);
+    assert_eq!(std::fs::read(&j.output).unwrap(), expected);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+trait RespExt {
+    fn set_status(self, s: &str) -> Self;
+}
+
+impl RespExt for HlsResp {
+    fn set_status(mut self, s: &str) -> Self {
+        if let Self::Static { status, .. } = &mut self {
+            *status = s.to_string();
+        }
+        self
+    }
+}
