@@ -121,6 +121,17 @@ async fn wait_mgr(mgr: &Arc<Manager>, id: u64) -> swiftget_engine::DownloadView 
     panic!("download did not finish in time: {:?}", mgr.get(id).map(|v| (v.status, v.error)));
 }
 
+async fn wait_paused(mgr: &Arc<Manager>, id: u64) -> swiftget_engine::DownloadView {
+    for _ in 0..500 {
+        let v = mgr.get(id).unwrap();
+        if v.status == Status::Paused && v.active_connections == 0 && v.segments.iter().all(|s| !s.3) {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("download did not pause cleanly: {:?}", mgr.get(id).map(|v| (v.status, v.active_connections)));
+}
+
 #[tokio::test]
 async fn probe_rejects_malformed_and_inconsistent_206() {
     let body = vec![b'x'; 1000];
@@ -300,12 +311,7 @@ async fn if_range_last_modified_fallback_detects_same_size_change() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     mgr.pause(id);
-    for _ in 0..200 {
-        if mgr.get(id).unwrap().status == Status::Paused {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let _ = wait_paused(&mgr, id).await;
     switched.store(true, Ordering::SeqCst);
     mgr.start(id);
     let done = wait_mgr(&mgr, id).await;
@@ -469,13 +475,7 @@ async fn expired_link_on_resume_preserves_partial_download_issue_70() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     mgr.pause(id);
-    for _ in 0..200 {
-        if mgr.get(id).unwrap().status == Status::Paused {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let before_bytes = mgr.get(id).unwrap().downloaded;
+    let before_bytes = wait_paused(&mgr, id).await.downloaded;
     assert!(before_bytes >= 400 * 1024);
 
     // Subcase A: expired link returns 200 text/html page -> must NOT complete or wipe .sgpart
@@ -575,13 +575,7 @@ async fn expired_link_on_resume_preserves_unknown_size_partial_download_issue_70
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     mgr.pause(id);
-    for _ in 0..200 {
-        if mgr.get(id).unwrap().status == Status::Paused {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let paused = mgr.get(id).unwrap();
+    let paused = wait_paused(&mgr, id).await;
     let before_bytes = paused.downloaded;
     assert!(before_bytes >= 128 * 1024, "expected >=128 KiB downloaded before pause, got {before_bytes}");
     assert_eq!(paused.total_size, None, "test requires unknown initial total_size");
