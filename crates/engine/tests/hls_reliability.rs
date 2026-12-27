@@ -652,3 +652,133 @@ impl RespExt for HlsResp {
         self
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_resume_invalidates_rotated_key_and_init_map_bytes() {
+    #[derive(Clone, Copy)]
+    enum Phase {
+        V1FailSeg1,
+        V2RotatedKey,
+        V2FailSeg1,
+        V3RotatedInit,
+    }
+
+    let key_v1: [u8; 16] = [0x11; 16];
+    let key_v2: [u8; 16] = [0x22; 16];
+    let iv: [u8; 16] = [0x33; 16];
+    let init_v1 = b"INIT_V1!".to_vec();
+    let init_v2 = b"INIT_V2!".to_vec();
+
+    let plain0_v1 = b"segment0-version1-plaintext".to_vec();
+    let plain0_v2 = b"segment0-version2-plaintext".to_vec();
+    let plain1_v2 = b"segment1-version2-plaintext".to_vec();
+    let plain0_v3 = b"segment0-version3-plaintext".to_vec();
+    let plain1_v3 = b"segment1-version3-plaintext".to_vec();
+
+    let enc = |plain: &[u8], key: &[u8; 16]| {
+        let mut ct = plain.to_vec();
+        let pad_len = ((plain.len() / 16) + 1) * 16;
+        ct.resize(pad_len, 0);
+        cbc::Encryptor::<aes::Aes128>::new_from_slices(key, &iv)
+            .unwrap()
+            .encrypt_padded_mut::<Pkcs7>(&mut ct, plain.len())
+            .unwrap();
+        ct
+    };
+
+    let seg0_v1 = enc(&plain0_v1, &key_v1);
+    let seg0_v2 = enc(&plain0_v2, &key_v2);
+    let seg1_v2 = enc(&plain1_v2, &key_v2);
+    let seg0_v3 = enc(&plain0_v3, &key_v2);
+    let seg1_v3 = enc(&plain1_v3, &key_v2);
+
+    let phase = Arc::new(Mutex::new(Phase::V1FailSeg1));
+    let seg0_hits = Arc::new(AtomicU32::new(0));
+    let iv_hex: String = iv.iter().map(|b| format!("{b:02x}")).collect();
+    let playlist = format!(
+        "#EXTM3U\n#EXT-X-MAP:URI=\"/init.bin\"\n#EXT-X-KEY:METHOD=AES-128,URI=\"/key.bin\",IV=0x{iv_hex}\n#EXTINF:4,\n/s0.ts\n#EXTINF:4,\n/s1.ts\n#EXT-X-ENDLIST\n"
+    )
+    .into_bytes();
+
+    let (ph, hits, iv1, iv2) = (phase.clone(), seg0_hits.clone(), init_v1.clone(), init_v2.clone());
+    let port = serve_hls(Arc::new(move |req: &HlsReq| {
+        let cur = *ph.lock().unwrap();
+        match req.path.as_str() {
+            "/list.m3u8" => HlsResp::ok(playlist.clone()),
+            "/init.bin" => match cur {
+                Phase::V1FailSeg1 | Phase::V2RotatedKey | Phase::V2FailSeg1 => HlsResp::ok(iv1.clone()),
+                Phase::V3RotatedInit => HlsResp::ok(iv2.clone()),
+            },
+            "/key.bin" => match cur {
+                Phase::V1FailSeg1 => HlsResp::ok(key_v1.to_vec()),
+                Phase::V2RotatedKey | Phase::V2FailSeg1 | Phase::V3RotatedInit => HlsResp::ok(key_v2.to_vec()),
+            },
+            "/s0.ts" => {
+                hits.fetch_add(1, Ordering::SeqCst);
+                match cur {
+                    Phase::V1FailSeg1 => HlsResp::ok(seg0_v1.clone()),
+                    Phase::V2RotatedKey | Phase::V2FailSeg1 => HlsResp::ok(seg0_v2.clone()),
+                    Phase::V3RotatedInit => HlsResp::ok(seg0_v3.clone()),
+                }
+            }
+            "/s1.ts" => match cur {
+                Phase::V1FailSeg1 | Phase::V2FailSeg1 => HlsResp::ok(vec![]).set_status("500 Internal Server Error"),
+                Phase::V2RotatedKey => HlsResp::ok(seg1_v2.clone()),
+                Phase::V3RotatedInit => HlsResp::ok(seg1_v3.clone()),
+            },
+            _ => HlsResp::ok(vec![]).set_status("404 Not Found"),
+        }
+    }))
+    .await;
+
+    let dir = std::env::temp_dir().join(format!("ezoo-hls-rotate-{}-{port}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut j = job(&format!("http://127.0.0.1:{port}/list.m3u8"), &dir);
+    j.connections = 1;
+
+    // Part A: Save seg0 decrypted with key_v1, then rotate /key.bin at the same URI & IV
+    assert!(hls::run(shared(), j.clone(), Arc::new(Progress::default()), CancellationToken::new()).await.is_err());
+    assert_eq!(seg0_hits.load(Ordering::SeqCst), 1);
+    assert!(dir.join("parts/000000.part").exists());
+    assert!(dir.join("parts/000000.meta").exists());
+
+    *phase.lock().unwrap() = Phase::V2RotatedKey;
+    let out_v2 = dir.join("out_v2.mp4");
+    hls::run(
+        shared(),
+        HlsJob { output: out_v2.clone(), ..j.clone() },
+        Arc::new(Progress::default()),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(seg0_hits.load(Ordering::SeqCst), 2, "key rotation at same URI must invalidate saved seg0");
+    let mut expected_v2 = init_v1.clone();
+    expected_v2.extend_from_slice(&plain0_v2);
+    expected_v2.extend_from_slice(&plain1_v2);
+    assert_eq!(std::fs::read(&out_v2).unwrap(), expected_v2);
+
+    // Part B: Save seg0 under init_v1 + key_v2, then rotate /init.bin bytes at the same URL
+    *phase.lock().unwrap() = Phase::V2FailSeg1;
+    assert!(hls::run(shared(), j.clone(), Arc::new(Progress::default()), CancellationToken::new()).await.is_err());
+    assert_eq!(seg0_hits.load(Ordering::SeqCst), 3);
+
+    *phase.lock().unwrap() = Phase::V3RotatedInit;
+    let out_v3 = dir.join("out_v3.mp4");
+    hls::run(
+        shared(),
+        HlsJob { output: out_v3.clone(), ..j },
+        Arc::new(Progress::default()),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(seg0_hits.load(Ordering::SeqCst), 4, "init-map byte rotation at same URL must invalidate saved seg0");
+    let mut expected_v3 = init_v2.clone();
+    expected_v3.extend_from_slice(&plain0_v3);
+    expected_v3.extend_from_slice(&plain1_v3);
+    assert_eq!(std::fs::read(&out_v3).unwrap(), expected_v3);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

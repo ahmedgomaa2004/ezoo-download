@@ -455,7 +455,13 @@ fn part_meta_file(dir: &Path, i: usize) -> PathBuf {
     dir.join(format!("{i:06}.meta"))
 }
 
-fn segment_fingerprint(media_url: &str, index: usize, part: &m3u8::Part) -> String {
+fn segment_fingerprint(
+    media_url: &str,
+    index: usize,
+    part: &m3u8::Part,
+    key_hash: Option<&[u8]>,
+    init_hash: Option<&[u8]>,
+) -> String {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     let feed_bytes = |c: &mut ring::digest::Context, b: &[u8]| {
         c.update(&(b.len() as u64).to_le_bytes());
@@ -470,7 +476,7 @@ fn segment_fingerprint(media_url: &str, index: usize, part: &m3u8::Part) -> Stri
         None => c.update(&[0]),
     };
 
-    feed_bytes(&mut ctx, b"hls-seg-v1");
+    feed_bytes(&mut ctx, b"hls-seg-v2");
     feed_bytes(&mut ctx, media_url.as_bytes());
     ctx.update(&(index as u64).to_le_bytes());
     ctx.update(&part.sequence.to_le_bytes());
@@ -487,6 +493,7 @@ fn segment_fingerprint(media_url: &str, index: usize, part: &m3u8::Part) -> Stri
                 }
                 None => ctx.update(&[0]),
             }
+            feed_bytes(&mut ctx, key_hash.unwrap_or(&[]));
         }
         None => ctx.update(&[0]),
     }
@@ -495,6 +502,7 @@ fn segment_fingerprint(media_url: &str, index: usize, part: &m3u8::Part) -> Stri
             ctx.update(&[1]);
             feed_bytes(&mut ctx, m.url.as_bytes());
             feed_range(&mut ctx, m.range);
+            feed_bytes(&mut ctx, init_hash.unwrap_or(&[]));
         }
         None => ctx.update(&[0]),
     }
@@ -600,6 +608,14 @@ pub async fn run_with_limits(
     let parts = Arc::new(playlist.parts);
     let chosen = Arc::new(chosen);
 
+    let key_digests: HashMap<&str, ring::digest::Digest> = keys
+        .iter()
+        .map(|(u, b)| (u.as_str(), ring::digest::digest(&ring::digest::SHA256, b)))
+        .collect();
+    let init_digests: HashMap<&InitMap, ring::digest::Digest> = init_maps
+        .iter()
+        .map(|(m, b)| (m, ring::digest::digest(&ring::digest::SHA256, b)))
+        .collect();
     // 3. Validate existing saved parts by segment identity before reusing them.
     let total = chosen.len();
     progress.parts_total.store(total as u32, Ordering::Relaxed);
@@ -611,7 +627,9 @@ pub async fn run_with_limits(
     for &i in chosen.iter() {
         let ppath = part_file(&job.temp_dir, i);
         let mpath = part_meta_file(&job.temp_dir, i);
-        let fp = segment_fingerprint(&url, i, &parts[i]);
+        let key_hash = parts[i].key.as_ref().and_then(|k| key_digests.get(k.uri.as_str())).map(|d| d.as_ref());
+        let init_hash = parts[i].map.as_ref().and_then(|m| init_digests.get(m)).map(|d| d.as_ref());
+        let fp = segment_fingerprint(&url, i, &parts[i], key_hash, init_hash);
         if let Some(len) = verify_saved_part(&ppath, &mpath, &fp) {
             reusable.insert(i);
             done += 1;
