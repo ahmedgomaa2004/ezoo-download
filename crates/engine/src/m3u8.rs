@@ -9,11 +9,19 @@ pub struct Key {
     pub iv: Option<[u8; 16]>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct InitMap {
+    pub url: String,
+    /// Optional byte range of the initialization resource: (offset, length)
+    pub range: Option<(u64, u64)>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Part {
     pub url: String,
     pub sequence: u64,
     pub key: Option<Key>,
+    pub map: Option<InitMap>,
     /// only these bytes of the address (#EXT-X-BYTERANGE): (offset, length)
     pub range: Option<(u64, u64)>,
     /// how long it plays, in seconds (#EXTINF)
@@ -85,12 +93,21 @@ pub fn best_variant(base: &str, text: &str) -> anyhow::Result<Option<String>> {
 }
 
 /// "1000@200" -> (1000, Some(200)); "1000" -> (1000, None)
+/// Rejects empty values, signs, non-digits, zero lengths, and u64 overflow.
 fn parse_byterange(s: &str) -> Option<(u64, Option<u64>)> {
-    let s = s.trim().trim_matches('"');
-    match s.split_once('@') {
-        Some((len, off)) => Some((len.trim().parse().ok()?, Some(off.trim().parse().ok()?))),
-        None => Some((s.parse().ok()?, None)),
+    let s = s.trim().trim_matches('"').trim();
+    let digits = |v: &str| -> Option<u64> {
+        let v = v.trim();
+        (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).then(|| v.parse().ok())?
+    };
+    let (len, off) = match s.split_once('@') {
+        Some((len, off)) => (digits(len)?, Some(digits(off)?)),
+        None => (digits(s)?, None),
+    };
+    if len == 0 || off.unwrap_or(0).checked_add(len).is_none() {
+        return None;
     }
+    Some((len, off))
 }
 
 fn parse_iv(s: &str) -> Option<[u8; 16]> {
@@ -141,10 +158,11 @@ pub fn parse_media(base: &str, text: &str) -> anyhow::Result<MediaPlaylist> {
     let mut pl = MediaPlaylist::default();
     let mut seq: u64 = 0;
     let mut key: Option<Key> = None;
-    // #EXT-X-BYTERANGE for the next part, and where the last range of each
-    // address ended (a range without "@offset" goes on from there)
+    let mut current_map: Option<InitMap> = None;
+    // #EXT-X-BYTERANGE for the next part, and the (url, end_offset) of the
+    // immediately preceding sub-ranged segment (for implicit "@offset").
     let mut next_range: Option<(u64, Option<u64>)> = None;
-    let mut range_end: HashMap<String, u64> = HashMap::new();
+    let mut prev_range: Option<(String, u64)> = None;
     let mut next_duration = 0.0f64;
     for line in text.lines().map(str::trim) {
         if line.is_empty() {
@@ -158,20 +176,45 @@ pub fn parse_media(base: &str, text: &str) -> anyhow::Result<MediaPlaylist> {
             key = match method.as_str() {
                 "NONE" | "" => None,
                 "AES-128" => {
-                    let uri = a.get("URI").ok_or_else(|| anyhow!("AES-128 key without URI"))?;
-                    Some(Key {
-                        uri: resolve(base, uri)?,
-                        iv: a.get("IV").and_then(|v| parse_iv(v)),
-                    })
+                    let uri = a
+                        .get("URI")
+                        .map(String::as_str)
+                        .map(str::trim)
+                        .filter(|u| !u.is_empty())
+                        .ok_or_else(|| anyhow!("AES-128 key without URI"))?;
+                    let iv = match a.get("IV") {
+                        Some(v) => Some(parse_iv(v).ok_or_else(|| anyhow!("invalid AES-128 IV"))?),
+                        None => None,
+                    };
+                    Some(Key { uri: resolve(base, uri)?, iv })
                 }
                 other => bail!("this stream is DRM protected ({other}) and cannot be downloaded"),
             };
         } else if let Some(attrs) = line.strip_prefix("#EXT-X-MAP:") {
             let a = parse_attrs(attrs);
-            if let Some(uri) = a.get("URI") {
-                pl.init_url = Some(resolve(base, uri)?);
-                pl.init_range = a.get("BYTERANGE").and_then(|r| parse_byterange(r)).map(|(len, off)| (off.unwrap_or(0), len));
+            let uri = a
+                .get("URI")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .ok_or_else(|| anyhow!("EXT-X-MAP without URI"))?;
+            let range = match a.get("BYTERANGE") {
+                Some(r) => {
+                    let (len, off) =
+                        parse_byterange(r).ok_or_else(|| anyhow!("invalid EXT-X-MAP BYTERANGE"))?;
+                    let off = off.unwrap_or(0);
+                    off.checked_add(len)
+                        .ok_or_else(|| anyhow!("EXT-X-MAP BYTERANGE overflow"))?;
+                    Some((off, len))
+                }
+                None => None,
+            };
+            let map = InitMap { url: resolve(base, uri)?, range };
+            if pl.init_url.is_none() {
+                pl.init_url = Some(map.url.clone());
+                pl.init_range = map.range;
             }
+            current_map = Some(map);
         } else if let Some(v) = line.strip_prefix("#EXTINF:") {
             let n = v.split(',').next().unwrap_or("").trim();
             next_duration = n.parse::<f64>().ok().filter(|d| d.is_finite() && *d >= 0.0 && *d < 86_400.0).unwrap_or(0.0);
@@ -184,15 +227,31 @@ pub fn parse_media(base: &str, text: &str) -> anyhow::Result<MediaPlaylist> {
                 bail!("the stream has too many parts");
             }
             let url = resolve(base, line)?;
-            let range = next_range.take().map(|(len, off)| {
-                let start = off.unwrap_or_else(|| range_end.get(&url).copied().unwrap_or(0));
-                range_end.insert(url.clone(), start + len);
-                (start, len)
-            });
+            let range = match next_range.take() {
+                Some((len, off)) => {
+                    let start = match off {
+                        Some(o) => o,
+                        None => match &prev_range {
+                            Some((prev_url, prev_end)) if *prev_url == url => *prev_end,
+                            _ => bail!("invalid implicit #EXT-X-BYTERANGE without a preceding sub-range of the same resource"),
+                        },
+                    };
+                    let end = start
+                        .checked_add(len)
+                        .ok_or_else(|| anyhow!("byte range overflow in playlist"))?;
+                    prev_range = Some((url.clone(), end));
+                    Some((start, len))
+                }
+                None => {
+                    prev_range = None;
+                    None
+                }
+            };
             pl.parts.push(Part {
                 url,
                 sequence: seq,
                 key: key.clone(),
+                map: current_map.clone(),
                 range,
                 duration: std::mem::take(&mut next_duration),
             });
@@ -268,5 +327,48 @@ mod tests {
     fn drm_is_refused() {
         let m = "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://x\"\na.ts\n#EXT-X-ENDLIST\n";
         assert!(parse_media("https://cdn.x/index.m3u8", m).is_err());
+    }
+
+    #[test]
+    fn invalid_implicit_byteranges_and_maps_are_rejected() {
+        // Implicit offset at playlist start
+        let at_start = "#EXTM3U\n#EXT-X-BYTERANGE:100\nall.mp4\n#EXT-X-ENDLIST\n";
+        assert!(parse_media("https://cdn.x/v/list.m3u8", at_start).is_err());
+
+        // Implicit offset after a different URI
+        let diff_uri = "#EXTM3U\n#EXT-X-BYTERANGE:100@0\na.mp4\n#EXT-X-BYTERANGE:50\nb.mp4\n#EXT-X-ENDLIST\n";
+        assert!(parse_media("https://cdn.x/v/list.m3u8", diff_uri).is_err());
+
+        // Implicit offset after a non-byterange segment of the same URI
+        let after_full = "#EXTM3U\n#EXT-X-BYTERANGE:100@0\na.mp4\na.mp4\n#EXT-X-BYTERANGE:50\na.mp4\n#EXT-X-ENDLIST\n";
+        assert!(parse_media("https://cdn.x/v/list.m3u8", after_full).is_err());
+
+        // Zero-length and overflowing ranges
+        assert!(parse_media("https://cdn.x/list.m3u8", "#EXTM3U\n#EXT-X-BYTERANGE:0@0\na.mp4\n").is_err());
+        assert!(parse_media("https://cdn.x/list.m3u8", "#EXTM3U\n#EXT-X-BYTERANGE:10@18446744073709551610\na.mp4\n").is_err());
+
+        // Broken EXT-X-MAP declarations
+        assert!(parse_media("https://cdn.x/list.m3u8", "#EXTM3U\n#EXT-X-MAP:BYTERANGE=\"10@0\"\na.mp4\n").is_err());
+        assert!(parse_media("https://cdn.x/list.m3u8", "#EXTM3U\n#EXT-X-MAP:URI=\"i.mp4\",BYTERANGE=\"bad\"\na.mp4\n").is_err());
+        assert!(parse_media("https://cdn.x/list.m3u8", "#EXTM3U\n#EXT-X-MAP:URI=\"i.mp4\",BYTERANGE=\"0@0\"\na.mp4\n").is_err());
+    }
+
+    #[test]
+    fn multiple_ext_x_map_track_per_segment() {
+        let m = concat!(
+            "#EXTM3U\n",
+            "#EXT-X-MAP:URI=\"init1.mp4\",BYTERANGE=\"100@0\"\n",
+            "#EXTINF:4,\nseg1.m4s\n",
+            "#EXTINF:4,\nseg2.m4s\n",
+            "#EXT-X-MAP:URI=\"../sub/init2.mp4\"\n",
+            "#EXTINF:4,\nseg3.m4s\n",
+            "#EXT-X-ENDLIST\n",
+        );
+        let pl = parse_media("https://cdn.x/v/list.m3u8", m).unwrap();
+        assert_eq!(pl.init_url.as_deref(), Some("https://cdn.x/v/init1.mp4"));
+        assert_eq!(pl.init_range, Some((0, 100)));
+        assert_eq!(pl.parts[0].map, Some(InitMap { url: "https://cdn.x/v/init1.mp4".into(), range: Some((0, 100)) }));
+        assert_eq!(pl.parts[1].map, pl.parts[0].map);
+        assert_eq!(pl.parts[2].map, Some(InitMap { url: "https://cdn.x/sub/init2.mp4".into(), range: None }));
     }
 }
