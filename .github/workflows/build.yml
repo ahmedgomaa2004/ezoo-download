@@ -217,6 +217,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "yt-core.test.js failed (exit $LASTEXITCODE)" }
           node extension/test/background.sim.js
           if ($LASTEXITCODE -ne 0) { throw "background.sim.js failed (exit $LASTEXITCODE)" }
+          node extension/test/helper.sim.js
+          if ($LASTEXITCODE -ne 0) { throw "helper.sim.js failed (exit $LASTEXITCODE)" }
       - name: Run engine tests
         shell: pwsh
         run: |

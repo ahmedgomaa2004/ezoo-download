@@ -61,8 +61,8 @@ let helperOffUntil = 0;
 let helperSeq = 0;
 let helperQuiet = null;
 
-async function helperAllowed() {
-  if (Date.now() < helperOffUntil) return false;
+async function helperAllowed(forceRetry = false) {
+  if (!forceRetry && Date.now() < helperOffUntil) return false;
   if (IS_FIREFOX) {
     // Firefox: only once the user said yes in the add-in's window
     try {
@@ -154,8 +154,8 @@ function helperResponse(status, body) {
 
 /** A request through the helper; null = not this way (the port is tried). */
 async function viaHelper(path, opts, ms) {
-  if (path === "/pair" || path === "/quit" || !(await helperAllowed())) return null;
   const start = START_PATHS.has(path) || !!opts.startApp;
+  if (path === "/pair" || path === "/quit" || !(await helperAllowed(start))) return null;
   const m = await helperAsk(
     {
       method: (opts.method || "GET").toUpperCase(),
@@ -466,7 +466,7 @@ followAppVersion();
 // "are you there": on the known port, else on the program's own port (the
 // known one may be kept by another program or by Windows); a busy computer
 // may take a moment, so it is asked twice before the program is "not running"
-async function appAlive() {
+async function appAlive({ startApp = false } = {}) {
   const { port } = await getOpts();
   const ask = async (p, ms) => {
     try {
@@ -477,7 +477,11 @@ async function appAlive() {
     }
   };
   try {
-    const h = await viaHelper("/ping", { headers: { "X-SwiftGet": "1" } }, 3000);
+    const h = await viaHelper(
+      "/ping",
+      { headers: { "X-SwiftGet": "1" }, startApp },
+      startApp ? 25000 : 3000
+    );
     if (h && h.ok) {
       followAppVersion();
       return true;
@@ -855,15 +859,20 @@ async function addBypass(url) {
   await chrome.storage.session.set({ [BYPASS_KEY]: list.slice(-50) });
 }
 
-/** The same address handed to the app a moment ago (pages and the browser can fire twice). */
-async function sentRecently(url) {
+/** True when the same address was handed to the app in the last 15 s. */
+async function wasSentRecently(url) {
   const list = (await chrome.storage.session.get(RECENT_KEY))[RECENT_KEY] || [];
   const now = Date.now();
-  const fresh = list.filter((r) => now - r.at < 15000);
-  const hit = fresh.some((r) => r.url === url);
-  if (!hit) fresh.push({ url, at: now });
+  return list.some((r) => now - r.at < 15000 && r.url === url);
+}
+
+/** Record a URL only after Ezoo Download acknowledges `/add`. */
+async function markSentRecently(url) {
+  const list = (await chrome.storage.session.get(RECENT_KEY))[RECENT_KEY] || [];
+  const now = Date.now();
+  const fresh = list.filter((r) => now - r.at < 15000 && r.url !== url);
+  fresh.push({ url, at: now });
   await chrome.storage.session.set({ [RECENT_KEY]: fresh.slice(-50) });
-  return hit;
 }
 
 /** The app's "Download with the browser" button: leave this one to the browser. */
@@ -927,7 +936,8 @@ async function decide(item) {
   // a form with a file in it can't be sent again
   const form = formFor(item.url);
   if (form === null) return no("form");
-  if (!(await appAlive())) return no("not-running"); // app not running: let the browser handle it
+  if (appConfig && !wanted(appConfig, url, baseName(item.filename), item.mime, currentKeys())) return no("rules");
+  if (!(await appAlive({ startApp: true }))) return no("not-running"); // app not running: let the browser handle it
   const cfg = await getConfig();
   if (!wanted(cfg, url, baseName(item.filename), item.mime, currentKeys())) return no("rules");
   if (await appSaysBrowser([item.url, url])) return no(""); // the user chose the browser for it
@@ -1032,7 +1042,7 @@ async function dropBrowserCopy(item) {
 async function takeOver(item, decided) {
   const url = item.finalUrl || item.url;
   const d = decided || { take: true };
-  if (d.already || (await sentRecently(url))) {
+  if (d.already || (await wasSentRecently(url))) {
     await dropBrowserCopy(item);
     return true;
   }
@@ -1046,17 +1056,13 @@ async function takeOver(item, decided) {
       store: await storeOf(item),
       form: d.form,
     });
-  } catch (e) {
-    // the app may have got it anyway (it was only slow to answer): never
-    // shown twice
-    if (e && e.name === "AbortError") {
-      await dropBrowserCopy(item);
-      return true;
-    }
-    // the app could not be reached: the browser keeps it
+  } catch {
+    // Keep the browser's download whenever `/add` was not acknowledged
+    // (including timeouts / AbortError) so nothing is lost and retries work.
     await leftToBrowser("not-running", item);
     return false;
   }
+  await markSentRecently(url);
   await dropBrowserCopy(item);
   return true;
 }
@@ -1066,10 +1072,13 @@ async function takeLink(url, referrer, store) {
   if (!/^https?:/i.test(url || "")) throw new Error("not a web address");
   const opts = await getOpts();
   if (!opts.enabled || !opts.intercept) throw new Error("sending is off");
-  if (!(await appAlive())) throw new Error("Ezoo Download is not running");
+  if (!(await appAlive({ startApp: true }))) throw new Error("Ezoo Download is not running");
   if (await appSaysBrowser([url])) throw new Error("the browser keeps it");
   // the same link clicked twice in a row: once is enough
-  if (!(await sentRecently(url))) await sendToApp({ url, referrer, store });
+  if (!(await wasSentRecently(url))) {
+    await sendToApp({ url, referrer, store });
+    await markSentRecently(url);
+  }
   // the browser may still start it (a second handler of the page): not again
   await addBypassTaken(url);
   return true;
@@ -1095,6 +1104,12 @@ async function justTaken(url) {
 const DECIDE_EARLY = !!(chrome.downloads.onDeterminingFilename && chrome.downloads.onDeterminingFilename.addListener);
 if (DECIDE_EARLY) {
   chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+    // Never participate in filename determination for downloads we do not take
+    // over (especially downloads started by other extensions, #100): returning
+    // synchronously without calling suggest() prevents Chrome's filename conflict.
+    if (!item || !isNewDownload(item)) return;
+    const earlyUrl = item.finalUrl || item.url;
+    if (!earlyUrl || !/^https?:/i.test(earlyUrl)) return;
     let answered = false;
     const keep = () => {
       if (!answered) {
@@ -1108,7 +1123,7 @@ if (DECIDE_EARLY) {
     };
     // never leave the browser waiting long (the download goes on with it,
     // and is still taken over if the app takes it afterwards)
-    const guard = setTimeout(keep, 9000);
+    const guard = setTimeout(keep, 15000);
     decide(item)
       .then(async (d) => {
         if (!d.take) {
@@ -1136,6 +1151,7 @@ const DECIDED = new Map();
 
 chrome.downloads.onCreated.addListener(async (item) => {
   if (DECIDE_EARLY) return;
+  if (!item || !isNewDownload(item)) return;
   forgetOld(DECIDED, 120000);
   if (DECIDED.has(item.url) || DECIDED.has(item.finalUrl)) return;
   // paused while the app is asked: nothing is saved twice
