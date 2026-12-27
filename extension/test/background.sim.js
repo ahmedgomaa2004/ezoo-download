@@ -24,13 +24,13 @@ const chrome = {
   contextMenus: { removeAll: () => {}, create: () => {}, onClicked: on("ctx") },
   cookies: { getAll: async (q) => (q.storeId === "1" ? [{ name: "private", value: "yes" }] : []), getAllCookieStores: async () => [{ id: "0", tabIds: [7] }, { id: "1", tabIds: [9] }] },
 };
-const ytCalls = []; const browserDl = []; const cancelled = []; const suggested = []; let appDown = false;
+const ytCalls = []; const browserDl = []; const cancelled = []; const suggested = []; let appDown = false; let appAbort = false;
 const fetch = async (url, opts = {}) => {
   // the program's key and real port, from the program's folder
   if (url === "chrome-extension://sim/token.json") return { ok: true, status: 200, json: async () => ({ token: "k".repeat(64), port: 47000 }) };
   if (url.startsWith("chrome-extension://sim/")) return { ok: true, status: 200, text: async () => "file" };
   if (url.endsWith("/ping") && pingExt) return { ok: true, status: 200, json: async () => ({ ext: pingExt }) };
-  if (url.endsWith("/add")) { if (appDown) throw new TypeError("Failed to fetch"); sent.push(JSON.parse(opts.body)); }
+  if (url.endsWith("/add")) { if (appAbort) { const e = new Error("timeout"); e.name = "AbortError"; throw e; } if (appDown) throw new TypeError("Failed to fetch"); sent.push(JSON.parse(opts.body)); }
   if (url.endsWith("/resolve") && JSON.parse(opts.body).url.includes("unsupported.example")) {
     return { ok: true, status: 200, json: async () => ({ ok: false, error: "Unsupported URL: https://unsupported.example/watch" }) };
   }
@@ -139,11 +139,23 @@ const tick = () => new Promise((r) => setTimeout(r, 20));
     const kept = suggested.includes(item.id), taken = cancelled.includes(item.id);
     assert(kept !== taken, "answered exactly once: left to the browser or taken by the app");
   };
+  const ignoredSync = async (o) => {
+    const item = { id: Math.random(), state: "in_progress", startTime: now, ...o };
+    const sentBefore = sent.length, cancelBefore = cancelled.length, sugBefore = suggested.length;
+    await listeners.dl(item);
+    const waits = listeners.det(item, () => suggested.push(item.id));
+    assert.strictEqual(waits, undefined, "ignored downloads must return synchronously without participating");
+    await tick();
+    assert.strictEqual(suggested.length, sugBefore, "must never call suggest() on ignored download");
+    assert.strictEqual(cancelled.length, cancelBefore, "must not cancel ignored download");
+    assert.strictEqual(sent.length, sentBefore, "must not send ignored download");
+  };
   let before = sent.length;
-  await dl({ url: "https://example.com/old.pdf", startTime: new Date(Date.now() - 3600e3).toISOString() });
-  await dl({ url: "https://example.com/done.pdf", state: "complete" });
-  await dl({ url: "https://example.com/ext.pdf", byExtensionId: "other" });
-  assert.strictEqual(sent.length, before, "restored / finished / extension downloads are left alone");
+  await ignoredSync({ url: "https://example.com/old.pdf", startTime: new Date(Date.now() - 3600e3).toISOString() });
+  await ignoredSync({ url: "https://example.com/done.pdf", state: "complete" });
+  await ignoredSync({ url: "https://example.com/ext.jpg", byExtensionId: "akhhinaijoocgjlmdcniglboegmclgjg", filename: "122156722893388370\\001.jpg" });
+  await ignoredSync({ url: "blob:https://example.com/123" });
+  assert.strictEqual(sent.length, before, "restored / finished / extension / blob downloads are left alone");
   await dl({ url: "https://example.com/new.pdf" });
   await dl({ url: "https://example.com/new.pdf" });
   assert.strictEqual(sent.length, before + 1, "a new download goes to the app once");
@@ -156,7 +168,30 @@ const tick = () => new Promise((r) => setTimeout(r, 20));
     assert.strictEqual(localStore.lastLeft.why, "not-running", "why it stayed is kept for the toolbar window");
   }
   appDown = false;
-  console.log("browser downloads: restored ones ignored, no repeats, no loop");
+  // retrying the exact same URL immediately after a network failure must succeed
+  {
+    const sBefore = sent.length, cBefore = cancelled.length;
+    await dl({ url: "https://example.com/fail.pdf" });
+    assert.strictEqual(sent.length, sBefore + 1, "retry after /add failure sends to app");
+    assert.strictEqual(cancelled.length, cBefore + 1, "retry drops browser copy once acknowledged");
+  }
+  // AbortError on /add must also keep the browser's copy and allow retrying the same URL
+  appAbort = true;
+  {
+    const sBefore = sent.length, cBefore = cancelled.length;
+    await dl({ url: "https://example.com/abort.pdf" });
+    assert.strictEqual(sent.length, sBefore, "aborted /add not recorded");
+    assert.strictEqual(cancelled.length, cBefore, "AbortError keeps browser download");
+    assert.strictEqual(localStore.lastLeft.why, "not-running");
+  }
+  appAbort = false;
+  {
+    const sBefore = sent.length, cBefore = cancelled.length;
+    await dl({ url: "https://example.com/abort.pdf" });
+    assert.strictEqual(sent.length, sBefore + 1, "retry after AbortError succeeds");
+    assert.strictEqual(cancelled.length, cBefore + 1, "retry after AbortError drops browser copy");
+  }
+  console.log("browser downloads: restored/other-extension ones ignored synchronously, retry after failure works");
   // a form's download: sent with what the form sent; one with a file in it stays
   {
     const url = "https://forms.example/export";
@@ -213,17 +248,24 @@ const tick = () => new Promise((r) => setTimeout(r, 20));
     localStore.enabled = false;
     listeners.store({ enabled: { newValue: false } }, "local");
     const before = sent.length;
-    await dl({ url: "https://example.com/while-off.zip" });
-    assert.strictEqual(sent.length, before, "off: the browser keeps its downloads");
+    await ignoredSync({ url: "https://example.com/while-off.zip" });
+    assert.strictEqual(sent.length, before, "off: the browser keeps its downloads synchronously");
     const cfg = await new Promise((r) => listeners.msg({ type: "swiftget-config" }, { tab: { id: 7, url: tabUrl } }, r));
     assert.strictEqual(cfg.enabled, false, "off: no buttons on videos");
     const n = tabMsgs.length;
     await ctx.pushToTab(7);
     assert.strictEqual(tabMsgs.slice(n).pop().items.length, 0, "off: nothing offered on the page");
     localStore.enabled = true;
+    listeners.store({ enabled: { newValue: true } }, "local");
     await dl({ url: "https://example.com/while-on.zip" });
     assert.strictEqual(sent.length, before + 1, "on again: back to the app");
-    console.log("on / off switch: off leaves everything to the browser");
+    // intercept off also returns synchronously without calling suggest()
+    localStore.intercept = false;
+    listeners.store({ intercept: { newValue: false } }, "local");
+    await ignoredSync({ url: "https://example.com/intercept-off.zip" });
+    localStore.intercept = true;
+    listeners.store({ intercept: { newValue: true } }, "local");
+    console.log("on / off switch: off and intercept=false ignore synchronously without suggest()");
   }
   // a DASH stream (.mpd): offered, its qualities come from the app
   {

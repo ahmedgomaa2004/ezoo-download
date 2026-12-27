@@ -4,14 +4,20 @@
 const fs = require("fs"), path = require("path"), vm = require("vm"), assert = require("assert");
 const dir = path.join(__dirname, "..");
 
-function load({ helper, firefox = false, granted = false }) {
+function load({ helper, firefox = false, granted = false, fetchPortUp = true }) {
   const on = () => ({ addListener: () => {} });
   const store = {};
+  const sessionStore = {};
   const fetched = [];
   const posted = [];
   const chrome = {
     storage: { onChanged: on(), local: { get: async (d) => ({ ...(typeof d === "object" && !Array.isArray(d) ? d : {}), ...store }), set: async (o) => Object.assign(store, o), remove: async () => {} },
-               session: { get: async () => ({}), set: async () => {}, remove: async () => {}, clear: async () => {} } },
+               session: {
+                 get: async (k) => { const ks = Array.isArray(k) ? k : [k]; const o = {}; for (const x of ks) if (x in sessionStore) o[x] = JSON.parse(JSON.stringify(sessionStore[x])); return o; },
+                 set: async (o) => Object.assign(sessionStore, JSON.parse(JSON.stringify(o))),
+                 remove: async (k) => { for (const x of [].concat(k)) delete sessionStore[x]; },
+                 clear: async () => { for (const k of Object.keys(sessionStore)) delete sessionStore[k]; },
+               } },
     downloads: { onCreated: on(), onDeterminingFilename: on() },
     webRequest: { onHeadersReceived: on(), onBeforeRequest: on(), onBeforeSendHeaders: on(), onSendHeaders: on() },
     tabs: { onUpdated: on(), onRemoved: on(), onCreated: on(), get: async () => null, query: async () => [], sendMessage: async () => {} },
@@ -46,7 +52,7 @@ function load({ helper, firefox = false, granted = false }) {
     fetched.push(url);
     if (url === "chrome-extension://sim/token.json") return { ok: true, status: 200, json: async () => ({ token: "k".repeat(64), port: 47000 }) };
     if (url.startsWith("chrome-extension://sim/")) return { ok: true, status: 200, text: async () => "file" };
-    if (url.includes(":9614/ping") || url.includes(":47000/")) return { ok: true, status: 200, json: async () => ({ ok: true, via: "port" }) };
+    if (fetchPortUp && (url.includes(":9614/ping") || url.includes(":47000/"))) return { ok: true, status: 200, json: async () => ({ ok: true, via: "port" }) };
     throw new TypeError("Failed to fetch");
   };
   const ctx = { chrome, fetch, AbortController, TextEncoder, crypto: globalThis.crypto, setTimeout, clearTimeout, console, URL,
@@ -104,6 +110,101 @@ const run = (s, code) => vm.runInContext(code, s.ctx);
   s = load({ helper: null });
   r = await run(s, `fetchWithTimeout(apiUrl(9614, "/config"), {}, 1000)`);
   assert.strictEqual((await r.json()).via, "port");
+
+  // 7. closed app (#91 / #71): passive appAlive() does not launch, while decide() passes start: true
+  {
+    let running = false;
+    s = load({
+      fetchPortUp: false,
+      helper: (m) => {
+        if (!running && !m.start) return { error: "down" };
+        if (!running && m.start) running = true;
+        if (m.path === "/config") return { status: 200, body: JSON.stringify({ captureExts: ["zip"], skipSites: [], skipAddresses: [], skipKey: "alt", forceKey: "none", torrents: true }) };
+        return { status: 200, body: JSON.stringify({ ok: true }) };
+      },
+    });
+    assert.strictEqual(await run(s, `appAlive()`), false, "passive check must not start closed app");
+    assert.strictEqual(running, false);
+    const dec = await run(s, `decide({ id: 1, state: "in_progress", startTime: new Date().toISOString(), url: "https://example.com/app.zip", filename: "app.zip" })`);
+    assert.strictEqual(dec.take, true, "decide() launches closed app via native helper");
+    assert.strictEqual(running, true);
+    assert.ok(s.posted.some((x) => x.path === "/ping" && x.start === true), "ping carried start: true");
+  }
+
+  // 8. closed app (#91 / #71): takeLink() launches closed app and hands off URL
+  {
+    let running = false;
+    s = load({
+      fetchPortUp: false,
+      helper: (m) => {
+        if (!running && !m.start) return { error: "down" };
+        if (!running && m.start) running = true;
+        if (m.path === "/browser") return { status: 200, body: JSON.stringify({ browser: false }) };
+        return { status: 200, body: JSON.stringify({ ok: true }) };
+      },
+    });
+    const ok = await run(s, `takeLink("https://example.com/archive.zip", "https://example.com/", undefined)`);
+    assert.strictEqual(ok, true);
+    assert.strictEqual(running, true);
+    assert.ok(s.posted.some((x) => x.path === "/ping" && x.start === true));
+    assert.ok(s.posted.some((x) => x.path === "/add" && x.start === true));
+  }
+
+  // 9. closed app (#91): active download retries native helper even during passive helperOffUntil cooldown
+  {
+    let phase = "gone";
+    let running = false;
+    s = load({
+      fetchPortUp: false,
+      helper: (m) => {
+        if (phase === "gone") return "gone";
+        if (!running && !m.start) return { error: "down" };
+        if (!running && m.start) running = true;
+        if (m.path === "/config") return { status: 200, body: JSON.stringify({ captureExts: ["zip"], skipSites: [], skipAddresses: [], skipKey: "alt", forceKey: "none", torrents: true }) };
+        return { status: 200, body: JSON.stringify({ ok: true }) };
+      },
+    });
+    assert.strictEqual(await run(s, `appAlive()`), false);
+    phase = "ready";
+    assert.strictEqual(await run(s, `appAlive()`), false, "passive check stays in cooldown");
+    const dec = await run(s, `decide({ id: 2, state: "in_progress", startTime: new Date().toISOString(), url: "https://example.com/app.zip", filename: "app.zip" })`);
+    assert.strictEqual(dec.take, true, "active download bypasses passive cooldown to launch app");
+    assert.strictEqual(running, true);
+  }
+
+  // 10. stale cached appConfig must not suppress launching closed app (#91)
+  {
+    let running = true;
+    let exts = ["pdf"];
+    s = load({
+      fetchPortUp: false,
+      helper: (m) => {
+        if (!running && !m.start) return { error: "down" };
+        if (!running && m.start) running = true;
+        if (m.path === "/config") return { status: 200, body: JSON.stringify({ captureExts: exts, skipSites: [], skipAddresses: [], skipKey: "alt", forceKey: "none", torrents: true }) };
+        return { status: 200, body: JSON.stringify({ ok: true }) };
+      },
+    });
+    await run(s, `getConfig()`);
+    // User updates rules in app to include zip, then closes app.
+    exts = ["zip"];
+    running = false;
+    s.posted.length = 0;
+    // Fresh cache (< 60s) excluding .zip still skips launch fast.
+    const freshDec = await run(s, `decide({ id: 3, state: "in_progress", startTime: new Date().toISOString(), url: "https://example.com/app.zip", filename: "app.zip" })`);
+    assert.strictEqual(freshDec.take, false);
+    assert.strictEqual(freshDec.why, "rules");
+    assert.strictEqual(running, false, "fresh excluded cache must not launch app");
+    assert.ok(!s.posted.some((x) => x.start === true), "fresh cache sent no start ping");
+    // Stale cache (>= 60s) falls through to launch app and refresh config.
+    run(s, `configAt = Date.now() - 61000`);
+    const staleDec = await run(s, `decide({ id: 4, state: "in_progress", startTime: new Date().toISOString(), url: "https://example.com/app.zip", filename: "app.zip" })`);
+    assert.strictEqual(staleDec.take, true, "stale cache must launch app and pick up updated rules");
+    assert.strictEqual(running, true);
+    assert.ok(s.posted.some((x) => x.path === "/ping" && x.start === true), "stale cache launched via native helper");
+    assert.ok(s.posted.some((x) => x.path === "/config"), "stale cache refreshed /config");
+    console.log("stale config cache: fresh skips launch, stale refreshes and launches");
+  }
   console.log("helper.sim: all good");
   process.exit(0);
 })().catch((e) => {
