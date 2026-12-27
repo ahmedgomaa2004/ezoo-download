@@ -400,6 +400,7 @@ impl Manager {
         }
 
         let part = rec.part_path();
+        let mut checksum_verified = false;
         match rec.kind {
             DownloadKind::Http => {
                 let validator = rec
@@ -423,20 +424,71 @@ impl Manager {
                 };
                 http_download::run(self.shared.clone(), job.clone(), segs.clone(), progress.clone(), cancel.clone()).await?;
                 // a packed file (RAR, ZIP, 7z...) never has long runs of empty
-                // bytes: such a run is a part that never came (the file was
-                // "damaged" while other programs got it whole). Those parts
-                // are fetched once more; empty again, they are what the
-                // server has.
+                // bytes: when a checksum is available, verify it once here with
+                // UI progress; only scan for zero-run holes if the checksum is
+                // absent or fails (preventing redundant 2x-3x full-file scans).
                 if let (true, Some(total)) = (rec.resumable && is_packed(&rec.file_name), rec.total_size) {
-                    let p2 = part.clone();
-                    let holes = tokio::task::spawn_blocking(move || find_holes(&p2)).await.unwrap_or_default();
-                    if !holes.is_empty() {
-                        let missing: u64 = holes.iter().map(|(a, b)| b - a).sum();
-                        eprintln!("{}: {} empty parts ({missing} bytes): fetched again", rec.file_name, holes.len());
-                        *segs.lock_ok() = segments_for_holes(total, &holes);
-                        progress.bytes.fetch_sub(missing.min(progress.bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
-                        http_download::run(self.shared.clone(), job, segs, progress.clone(), cancel.clone()).await?;
+                    let want = {
+                        let inner = self.inner.lock_ok();
+                        inner
+                            .entries
+                            .get(&id)
+                            .and_then(|e| e.rec.checksum.clone())
+                            .or_else(|| rec.checksum.clone())
+                    };
+                    let want = want
+                        .as_deref()
+                        .filter(|_| rec.clip.is_none())
+                        .and_then(crate::checksum::Expected::parse);
+
+                    progress.assembling.store(true, Ordering::Relaxed);
+                    progress.set_step(Some(Step::Check));
+                    if let Some(want) = want {
+                        let (p2, pr, c2, w2) = (part.clone(), progress.clone(), cancel.clone(), want);
+                        let same = tokio::task::spawn_blocking(move || {
+                            crate::checksum::matches(&p2, &w2, &|f| pr.step_at(f), &|| c2.is_cancelled())
+                        })
+                        .await?;
+                        if cancel.is_cancelled() {
+                            progress.set_step(None);
+                            progress.assembling.store(false, Ordering::Relaxed);
+                            return Err(Cancelled.into());
+                        }
+                        if same.unwrap_or(false) {
+                            checksum_verified = true;
+                        }
                     }
+                    if !checksum_verified {
+                        let (p2, pr, c2) = (part.clone(), progress.clone(), cancel.clone());
+                        let holes = tokio::task::spawn_blocking(move || {
+                            find_holes_watched(&p2, &|f| pr.step_at(f), &|| c2.is_cancelled())
+                        })
+                        .await?;
+                        if cancel.is_cancelled() {
+                            progress.set_step(None);
+                            progress.assembling.store(false, Ordering::Relaxed);
+                            return Err(Cancelled.into());
+                        }
+                        let holes = match holes {
+                            Ok(h) => h,
+                            Err(e) if e.is::<Cancelled>() => {
+                                progress.set_step(None);
+                                progress.assembling.store(false, Ordering::Relaxed);
+                                return Err(e);
+                            }
+                            Err(_) => Vec::new(),
+                        };
+                        if !holes.is_empty() {
+                            progress.set_step(None);
+                            progress.assembling.store(false, Ordering::Relaxed);
+                            let missing: u64 = holes.iter().map(|(a, b)| b - a).sum();
+                            eprintln!("{}: {} empty parts ({missing} bytes): fetched again", rec.file_name, holes.len());
+                            *segs.lock_ok() = segments_for_holes(total, &holes);
+                            progress.bytes.fetch_sub(missing.min(progress.bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
+                            http_download::run(self.shared.clone(), job, segs, progress.clone(), cancel.clone()).await?;
+                        }
+                    }
+                    progress.set_step(None);
                 }
             }
             DownloadKind::Hls => {
@@ -499,7 +551,7 @@ impl Manager {
                 let _ = std::fs::remove_file(&tmp);
             }
         }
-        self.finish_file(id, &rec, &progress, &cancel).await
+        self.finish_file(id, &rec, &progress, &cancel, checksum_verified).await
     }
 
     /// A file on an FTP server: its size and date asked (a changed file is
@@ -561,7 +613,7 @@ impl Manager {
             limiter,
         };
         crate::ftp::run(self.shared.clone(), job, segs, progress.clone(), cancel.clone()).await?;
-        self.finish_file(id, &rec, &progress, &cancel).await
+        self.finish_file(id, &rec, &progress, &cancel, false).await
     }
 
     /// "Download a part of a video": only the part is fetched (the parts of
@@ -615,7 +667,7 @@ impl Manager {
             });
         }
         progress.assembling.store(false, Ordering::Relaxed);
-        self.finish_file(id, &rec, &progress, &cancel).await
+        self.finish_file(id, &rec, &progress, &cancel, false).await
     }
 
 
@@ -852,7 +904,7 @@ impl Manager {
         joined?;
         let _ = std::fs::remove_file(rec.video_part_path());
         let _ = std::fs::remove_file(rec.audio_part_path());
-        self.finish_file(id, &rec, &progress, &cancel).await
+        self.finish_file(id, &rec, &progress, &cancel, false).await
     }
 
 }

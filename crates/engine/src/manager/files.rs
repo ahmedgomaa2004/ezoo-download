@@ -2,6 +2,199 @@
 
 use super::*;
 
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn is_cross_device_error(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(windows)]
+    if e.raw_os_error() == Some(17) {
+        return true; // ERROR_NOT_SAME_DEVICE
+    }
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(18) {
+        return true; // EXDEV
+    }
+    false
+}
+
+/// Atomically move `from` to `to`, failing without overwriting if `to` already exists.
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let src: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+        let dst: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+        // MOVEFILE_REPLACE_EXISTING = 1; passing 0 fails atomically if dst exists
+        // and fails with ERROR_NOT_SAME_DEVICE (17) across volumes.
+        let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) };
+        if ok == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if from.is_dir() {
+            if to.exists() {
+                return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "destination already exists"));
+            }
+            return std::fs::rename(from, to);
+        }
+        std::fs::hard_link(from, to)?;
+        std::fs::remove_file(from)?;
+        Ok(())
+    }
+}
+
+fn create_unique_staging_file(dir: &Path, base_name: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for _ in 0..64 {
+        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{base_name}.ezoo-move-{pid}-{nanos}-{seq}.tmp"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(f) => return Ok((candidate, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not allocate unique staging file"))
+}
+
+fn remove_file_retry(path: &Path) -> std::io::Result<()> {
+    crate::fileio::set_hidden(path, false);
+    for _ in 0..10 {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    std::fs::remove_file(path)
+}
+
+pub(crate) fn move_path_safely(
+    from: &Path,
+    new_path: &Path,
+    replace: bool,
+    force_cross_device: bool,
+    before_promote: Option<&dyn Fn(&Path)>,
+) -> anyhow::Result<()> {
+    if paths_refer_to_same_file(from, new_path) {
+        return Ok(());
+    }
+    if !from.exists() {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+    }
+    if new_path.exists() && !replace {
+        anyhow::bail!("a file with this name is already in that folder: {}", new_path.display());
+    }
+    let dir = new_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+
+    let fast_err = if force_cross_device {
+        Some(std::io::Error::other("forced cross-device test"))
+    } else {
+        let res = if replace {
+            std::fs::rename(from, new_path)
+        } else {
+            rename_no_replace(from, new_path)
+        };
+        match res {
+            Ok(()) => return Ok(()),
+            Err(e) => Some(e),
+        }
+    };
+
+    if let Some(err) = fast_err {
+        if !force_cross_device && !is_cross_device_error(&err) {
+            return Err(err.into());
+        }
+    }
+
+    // Cross-device fallback: copy to a uniquely created staging file on the
+    // destination filesystem, verify length, promote atomically, then remove source.
+    let base_name = new_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let expected_len = std::fs::metadata(from)?.len();
+    let (tmp, mut dst) = create_unique_staging_file(dir, &base_name)?;
+    let copy_res = (|| -> std::io::Result<()> {
+        let mut src = std::fs::File::open(from)?;
+        let copied = std::io::copy(&mut src, &mut dst)?;
+        use std::io::Write;
+        dst.flush()?;
+        dst.sync_all()?;
+        drop(src);
+        if copied != expected_len {
+            return Err(std::io::Error::other("the copy is not complete"));
+        }
+        Ok(())
+    })();
+    drop(dst);
+    if copy_res.is_ok() {
+        let on_disk_ok = std::fs::metadata(&tmp).map(|m| m.len() == expected_len).unwrap_or(false);
+        if !on_disk_ok {
+            let _ = std::fs::remove_file(&tmp);
+            anyhow::bail!("the file could not be moved: staging verification failed");
+        }
+    } else if let Err(e) = copy_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(anyhow!("the file could not be moved: {e}"));
+    }
+
+    if let Some(hook) = before_promote {
+        hook(&tmp);
+    }
+
+    let promote = if replace {
+        std::fs::rename(&tmp, new_path)
+    } else {
+        rename_no_replace(&tmp, new_path)
+    };
+    if let Err(e) = promote {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(anyhow!("the file could not be moved: {e}"));
+    }
+
+    if let Err(rm_err) = remove_file_retry(from) {
+        if !replace {
+            if let Err(rollback_err) = std::fs::remove_file(new_path) {
+                anyhow::bail!(
+                    "the file was copied to {}, but removing the original failed ({rm_err}); rollback also failed ({rollback_err})",
+                    new_path.display()
+                );
+            }
+        }
+        anyhow::bail!("the file was moved, but removing the original {} failed: {rm_err}", from.display());
+    }
+    Ok(())
+}
+
 impl Manager {
     /// Move / rename a finished file ("Save as" for downloads that are done).
     /// `replace`: the user agreed to replace a file of that name there.
@@ -16,45 +209,7 @@ impl Manager {
             }
             e.rec.target_path()
         };
-        if from == new_path {
-            return Ok(());
-        }
-        // a file of that name there already is replaced only when the user said so
-        if new_path.exists() && !replace {
-            anyhow::bail!("a file with this name is already in that folder: {}", new_path.display());
-        }
-        if let Some(dir) = new_path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        if let Err(e) = std::fs::rename(&from, new_path) {
-            if !from.exists() {
-                return Err(e.into());
-            }
-            // another drive: a copy under a passing name first, then the real
-            // name, and only then the old file goes
-            let tmp = new_path.with_file_name(format!(
-                ".{}.ezoo-move",
-                new_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-            ));
-            let copied = std::fs::copy(&from, &tmp).and_then(|n| {
-                let same = std::fs::metadata(&from).map(|m| m.len() == n).unwrap_or(false);
-                if same {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::other("the copy is not complete"))
-                }
-            });
-            if let Err(e) = copied.and_then(|_| {
-                if new_path.exists() && !replace {
-                    return Err(std::io::Error::other("a file with this name appeared in that folder"));
-                }
-                std::fs::rename(&tmp, new_path)
-            }) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(anyhow!("the file could not be moved: {e}"));
-            }
-            let _ = std::fs::remove_file(&from);
-        }
+        move_path_safely(&from, new_path, replace, false, None)?;
         let mut inner = self.inner.lock_ok();
         if let Some(e) = inner.entries.get_mut(&id) {
             e.rec.save_dir = new_path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
@@ -69,7 +224,7 @@ impl Manager {
 
 
     /// Unfinished download: save to another folder / name (nothing written yet,
-    /// or the temporary file moves along).
+    /// or the temporary file moves along transactionally).
     pub fn change_target(&self, id: DownloadId, dir: &Path, name: &str) -> anyhow::Result<()> {
         let mut inner = self.inner.lock_ok();
         let e = inner.entries.get_mut(&id).ok_or_else(|| anyhow!("download not found"))?;
@@ -79,18 +234,50 @@ impl Manager {
         if e.rec.status == Status::Completed {
             anyhow::bail!("use Move / Rename for finished files");
         }
-        let old = e.rec.clone();
-        std::fs::create_dir_all(dir)?;
-        e.rec.save_dir = dir.to_path_buf();
-        e.rec.file_name = filename::sanitize(name);
-        e.rec.auto_name = false;
-        for (from, to) in old.temp_paths().into_iter().zip(e.rec.temp_paths()) {
-            if from.exists() && from != to && std::fs::rename(&from, &to).is_err() {
-                e.rec.save_dir = old.save_dir.clone();
-                e.rec.file_name = old.file_name.clone();
-                anyhow::bail!("could not move the partly downloaded data");
+        let mut next = e.rec.clone();
+        next.save_dir = dir.to_path_buf();
+        next.file_name = filename::sanitize(name);
+        next.auto_name = false;
+        next.category = self.settings.read_ok().category_of(&next.file_name, &next.url);
+
+        let pairs: Vec<(PathBuf, PathBuf)> = e
+            .rec
+            .temp_paths()
+            .into_iter()
+            .zip(next.temp_paths())
+            .filter(|(from, to)| from.exists() && !paths_refer_to_same_file(from, to))
+            .collect();
+
+        // Check destination collisions before modifying any filesystem state.
+        let from_set: Vec<&PathBuf> = pairs.iter().map(|(f, _)| f).collect();
+        for (_, to) in &pairs {
+            if to.exists() && !from_set.iter().any(|f| paths_refer_to_same_file(f, to)) {
+                anyhow::bail!("a temporary file already exists at {}", to.display());
             }
         }
+
+        std::fs::create_dir_all(dir)?;
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (from, to) in pairs {
+            if let Err(err) = rename_no_replace(&from, &to) {
+                let mut rollback_errs = Vec::new();
+                for (orig, dest) in moved.into_iter().rev() {
+                    if let Err(re) = rename_no_replace(&dest, &orig) {
+                        rollback_errs.push(format!("{} -> {}: {re}", dest.display(), orig.display()));
+                    }
+                }
+                if rollback_errs.is_empty() {
+                    anyhow::bail!("could not move the partly downloaded data: {err}");
+                }
+                anyhow::bail!(
+                    "could not move the partly downloaded data ({err}); rollback also failed: {}",
+                    rollback_errs.join("; ")
+                );
+            }
+            moved.push((from, to));
+        }
+
+        e.rec = next;
         inner.dirty = true;
         Ok(())
     }
@@ -210,7 +397,15 @@ impl Manager {
 
     /// `.sgpart` -> real name (pick a new name if that one got taken meanwhile).
     /// To a folder on another disk it is copied, with its own bar.
-    pub(super) async fn finish_file(&self, id: DownloadId, rec: &DownloadRecord, progress: &Arc<Progress>, cancel: &CancellationToken) -> anyhow::Result<()> {
+    pub(super) async fn finish_file(
+        &self,
+        id: DownloadId,
+        rec: &DownloadRecord,
+        progress: &Arc<Progress>,
+        cancel: &CancellationToken,
+        checksum_verified: bool,
+    ) -> anyhow::Result<()> {
+        progress.assembling.store(true, Ordering::Relaxed);
         // name and folder may have changed while it was downloading
         let (save_dir, file_name) = {
             let inner = self.inner.lock_ok();
@@ -239,22 +434,31 @@ impl Manager {
             let inner = self.inner.lock_ok();
             inner.entries.get(&id).and_then(|e| e.rec.checksum.clone()).or_else(|| rec.checksum.clone())
         };
-        if let Some(want) = want.as_deref().filter(|_| rec.kind == DownloadKind::Http && rec.clip.is_none()).and_then(crate::checksum::Expected::parse) {
-            progress.set_step(Some(Step::Check));
-            let (p2, pr, c2, w2) = (part.clone(), progress.clone(), cancel.clone(), want.clone());
-            let same = tokio::task::spawn_blocking(move || crate::checksum::matches(&p2, &w2, &|f| pr.step_at(f), &|| c2.is_cancelled())).await?;
-            progress.set_step(None);
-            if cancel.is_cancelled() {
-                return Err(Cancelled.into());
-            }
-            if !same? {
-                anyhow::bail!(
-                    "the downloaded file is damaged: its checksum ({}) is not the one it should have - download it again",
-                    want.algo.name()
-                );
+        if !checksum_verified {
+            if let Some(want) = want
+                .as_deref()
+                .filter(|_| rec.kind == DownloadKind::Http && rec.clip.is_none())
+                .and_then(crate::checksum::Expected::parse)
+            {
+                progress.set_step(Some(Step::Check));
+                let (p2, pr, c2, w2) = (part.clone(), progress.clone(), cancel.clone(), want.clone());
+                let same = tokio::task::spawn_blocking(move || crate::checksum::matches(&p2, &w2, &|f| pr.step_at(f), &|| c2.is_cancelled())).await?;
+                progress.set_step(None);
+                if cancel.is_cancelled() {
+                    return Err(Cancelled.into());
+                }
+                if !same? {
+                    anyhow::bail!(
+                        "the downloaded file is damaged: its checksum ({}) is not the one it should have - download it again",
+                        want.algo.name()
+                    );
+                }
             }
         }
-        let _ = std::fs::create_dir_all(&save_dir);
+        if let Err(e) = std::fs::create_dir_all(&save_dir) {
+            progress.set_step(None);
+            return Err(e.into());
+        }
         // every byte on the disk before the file is called done (Windows may
         // still hold some in memory: a shutdown right after would lose them)
         let p2 = part.clone();
@@ -272,6 +476,7 @@ impl Manager {
         if !moved {
             // temporary folder on another disk: copied (its own bar), then removed
             progress.set_step(Some(Step::Move));
+            let expected_len = std::fs::metadata(&part).map(|m| m.len()).ok();
             let (from, to, p2, c2) = (part.clone(), target.clone(), progress.clone(), cancel.clone());
             let copied = tokio::task::spawn_blocking(move || copy_watched(&from, &to, &|f| p2.step_at(f), &c2)).await?;
             if let Err(e) = copied {
@@ -279,11 +484,24 @@ impl Manager {
                 progress.set_step(None);
                 return Err(e);
             }
+            if let Some(exp) = expected_len {
+                let got = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+                if got != exp {
+                    let _ = std::fs::remove_file(&target);
+                    progress.set_step(None);
+                    anyhow::bail!("copied file size mismatch ({got} instead of {exp} bytes)");
+                }
+            }
             let t2 = target.clone();
             tokio::task::spawn_blocking(move || std::fs::OpenOptions::new().write(true).open(&t2).and_then(|f| f.sync_all())).await?.ok();
-            let _ = std::fs::remove_file(&part);
+            let p_rm = part.clone();
+            tokio::task::spawn_blocking(move || remove_file_retry(&p_rm)).await.ok();
         }
+        crate::fileio::set_hidden(&target, false);
         progress.set_step(None);
+        if !target.is_file() {
+            anyhow::bail!("finished file is missing at {}", target.display());
+        }
         let settings = self.settings();
         if settings.set_file_date {
             if let Some(t) = rec.server_time {
@@ -362,6 +580,7 @@ pub(super) fn remove_temp_files(rec: &DownloadRecord, in_use: &HashSet<PathBuf>)
         if p.is_dir() {
             ok &= std::fs::remove_dir_all(&p).is_ok();
         } else if p.exists() {
+            crate::fileio::set_hidden(&p, false);
             ok &= std::fs::remove_file(&p).is_ok();
         }
     }
@@ -435,17 +654,22 @@ pub(super) fn is_packed(file_name: &str) -> bool {
     ) || file_name.to_ascii_lowercase().contains(".part") && file_name.to_ascii_lowercase().ends_with(".rar")
 }
 
-/// Runs of at least 64 KiB of zero bytes in the file: [start, end).
-pub(super) fn find_holes(path: &Path) -> Vec<(u64, u64)> {
+/// Runs of at least 64 KiB of zero bytes in the file: [start, end), reporting progress and honoring cancellation.
+pub(super) fn find_holes_watched(path: &Path, on: &dyn Fn(f64), stop: &dyn Fn() -> bool) -> anyhow::Result<Vec<(u64, u64)>> {
     const MIN_HOLE: u64 = 64 * 1024;
     use std::io::Read;
-    let Ok(mut f) = std::fs::File::open(path) else { return Vec::new() };
+    let Ok(mut f) = std::fs::File::open(path) else { return Ok(Vec::new()) };
+    let total = f.metadata().map(|m| m.len()).unwrap_or(0).max(1);
     let mut buf = vec![0u8; 1 << 20];
     let (mut at, mut run_start): (u64, Option<u64>) = (0, None);
     let mut holes = Vec::new();
     loop {
+        if stop() {
+            return Err(Cancelled.into());
+        }
         let n = match f.read(&mut buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(e) => return Err(e.into()),
             Ok(n) => n,
         };
         let chunk = &buf[..n];
@@ -465,13 +689,19 @@ pub(super) fn find_holes(path: &Path) -> Vec<(u64, u64)> {
             }
         }
         at += n as u64;
+        on(at as f64 / total as f64);
     }
     if let Some(s) = run_start {
         if at - s >= MIN_HOLE {
             holes.push((s, at));
         }
     }
-    holes
+    Ok(holes)
+}
+
+#[cfg(test)]
+pub(super) fn find_holes(path: &Path) -> Vec<(u64, u64)> {
+    find_holes_watched(path, &|_| {}, &|| false).unwrap_or_default()
 }
 
 /// A table where only the holes are left to get.
@@ -575,6 +805,95 @@ mod media_tests {
         assert!(not_the_media(&p, "film.mp4").unwrap().contains("stream"));
         std::fs::write(&p, [0u8, 0, 0, 0x20, b'f', b't', b'y', b'p']).unwrap();
         assert_eq!(not_the_media(&p, "film.mp4"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod move_tests {
+    use super::{find_holes_watched, move_path_safely, Cancelled};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn move_path_safely_covers_collisions_cross_device_and_equivalent_paths() {
+        let root = std::env::temp_dir().join(format!("ezoo-movetest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        // 1. Equivalent path returns Ok(()) without touching the file
+        let f1 = src_dir.join("a.bin");
+        std::fs::write(&f1, b"payload-a").unwrap();
+        move_path_safely(&f1, &src_dir.join(".").join("a.bin"), false, false, None).unwrap();
+        assert_eq!(std::fs::read(&f1).unwrap(), b"payload-a");
+
+        // 2. Existing destination with replace=false preserves both files
+        let existing = dst_dir.join("target.bin");
+        std::fs::write(&existing, b"keep-existing").unwrap();
+        assert!(move_path_safely(&f1, &existing, false, false, None).is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-existing");
+        assert_eq!(std::fs::read(&f1).unwrap(), b"payload-a");
+
+        // 3. Same-disk non-cross-device error (e.g. destination is an existing directory)
+        // returns an error without creating staging files
+        assert!(move_path_safely(&f1, &dst_dir, true, false, None).is_err());
+        let stray_tmp: Vec<_> = std::fs::read_dir(&dst_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("ezoo-move"))
+            .collect();
+        assert!(stray_tmp.is_empty());
+
+        // 4. Simulated cross-device move with a pre-existing predictable staging file:
+        // unrelated `.target2.bin.ezoo-move` is preserved untouched.
+        let predictable = dst_dir.join(".target2.bin.ezoo-move");
+        std::fs::write(&predictable, b"unrelated-user-file").unwrap();
+        let target2 = dst_dir.join("target2.bin");
+        move_path_safely(&f1, &target2, false, true, None).unwrap();
+        assert_eq!(std::fs::read(&target2).unwrap(), b"payload-a");
+        assert!(!f1.exists());
+        assert_eq!(std::fs::read(&predictable).unwrap(), b"unrelated-user-file");
+
+        // 5. Simulated cross-device move where a destination file appears concurrently
+        // right before promote (replace=false): fails cleanly and preserves both.
+        let f2 = src_dir.join("b.bin");
+        std::fs::write(&f2, b"payload-b").unwrap();
+        let race_target = dst_dir.join("raced.bin");
+        let rt_clone = race_target.clone();
+        let hook = move |_tmp: &std::path::Path| {
+            std::fs::write(&rt_clone, b"winner").unwrap();
+        };
+        assert!(move_path_safely(&f2, &race_target, false, true, Some(&hook)).is_err());
+        assert_eq!(std::fs::read(&race_target).unwrap(), b"winner");
+        assert_eq!(std::fs::read(&f2).unwrap(), b"payload-b");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn find_holes_watched_reports_progress_and_honors_cancel() {
+        let dir = std::env::temp_dir().join(format!("ezoo-holeswatch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("arch.7z.sgpart");
+        let mut data = vec![0x5Au8; 2_500_000];
+        data[1_000_000..1_200_000].fill(0);
+        std::fs::write(&p, &data).unwrap();
+
+        let last = std::cell::Cell::new(0.0f64);
+        let holes = find_holes_watched(&p, &|f| last.set(f), &|| false).unwrap();
+        assert_eq!(holes, vec![(1_000_000, 1_200_000)]);
+        assert!((last.get() - 1.0).abs() < 1e-6, "progress should reach 1.0, got {}", last.get());
+
+        let stop = AtomicBool::new(false);
+        let err = find_holes_watched(&p, &|_| stop.store(true, Ordering::Relaxed), &|| {
+            stop.load(Ordering::Relaxed)
+        })
+        .unwrap_err();
+        assert!(err.is::<Cancelled>(), "expected Cancelled, got {err:#}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

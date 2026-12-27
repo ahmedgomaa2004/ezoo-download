@@ -34,7 +34,7 @@ mod runner;
 mod torrent_ops;
 
 use files::{
-    file_identity, find_holes, inside, is_packed, paths_in_use_but, remove_temp_files,
+    file_identity, find_holes_watched, inside, is_packed, paths_in_use_but, remove_temp_files,
     remove_torrent_data, segments_for_holes,
 };
 use runner::{cut_source, ClipWork};
@@ -588,6 +588,7 @@ impl Manager {
             inner.entries.remove(&id)
         };
         let Some(entry) = entry else { return };
+        let was_running = entry.task.is_some();
         if let Some(t) = &entry.task {
             t.cancel();
         }
@@ -601,13 +602,23 @@ impl Manager {
         let file_then = (delete_file && rec.status == Status::Completed && rec.kind != DownloadKind::Torrent)
             .then(|| file_identity(&rec.target_path()))
             .flatten();
+        let temp_done = if !was_running && rec.kind != DownloadKind::Torrent {
+            remove_temp_files(&rec, &me.paths_in_use())
+        } else {
+            false
+        };
+        if temp_done && file_then.is_none() && !was_running && rec.kind != DownloadKind::Torrent {
+            return;
+        }
         self.rt.spawn(async move {
             // a torrent is let go of (it stops sharing, its files are closed)
             if let Some(h) = hash {
                 me.torrents.forget(&h).await;
             }
             // give running connections a moment to close their file handles
-            tokio::time::sleep(Duration::from_millis(800)).await;
+            if was_running || rec.kind == DownloadKind::Torrent {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            }
             // (a torrent's last round may have filled it again meanwhile)
             me.torrent_live.lock_ok().remove(&id);
             for _ in 0..5 {
@@ -644,9 +655,11 @@ impl Manager {
         if gone.is_empty() {
             return;
         }
-        let mut recs = Vec::with_capacity(gone.len());
+        let mut stopped = Vec::new();
+        let mut running = Vec::new();
         let mut hashes = Vec::new();
         for e in gone {
+            let active = e.task.is_some();
             if let Some(t) = &e.task {
                 t.cancel();
             }
@@ -655,7 +668,18 @@ impl Manager {
                 hashes.extend(bt::hash_of(&e.rec.url));
             }
             if e.rec.status != Status::Completed {
-                recs.push(e.rec);
+                if active || e.rec.kind == DownloadKind::Torrent {
+                    running.push(e.rec);
+                } else {
+                    stopped.push(e.rec);
+                }
+            }
+        }
+        let in_use_now = self.paths_in_use();
+        let mut recs = running;
+        for rec in stopped {
+            if !remove_temp_files(&rec, &in_use_now) {
+                recs.push(rec);
             }
         }
         if recs.is_empty() && hashes.is_empty() {
