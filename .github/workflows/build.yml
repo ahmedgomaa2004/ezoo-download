@@ -233,8 +233,12 @@ jobs:
         shell: pwsh
         run: |
           cargo install cargo-audit --version 0.22.2 --locked
-          # fails on published vulnerabilities; "unmaintained" notices only warn
-          cargo audit
+          # fails on published vulnerabilities; "unmaintained" notices only warn.
+          # RUSTSEC-2026-0724 (zbus 5.19.0, fixed in >=6.9.0) is Linux-only transitive
+          # via accesskit_unix/ashpd/atspi-common/atspi-proxies/ksni/i-slint-backend-winit
+          # and is not compiled into the Windows x64 binary (ADR-0002). Remove this
+          # waiver once the parent crates allow zbus >=6.9.
+          cargo audit --ignore RUSTSEC-2026-0724
       - name: Build release
         shell: pwsh
         run: |
