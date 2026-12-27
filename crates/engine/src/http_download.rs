@@ -116,10 +116,130 @@ impl FileCheck {
     }
 }
 
+/// Cap queued blocking file writes/reads so a cancellation cannot accumulate
+/// unbounded pending tasks on the Tokio blocking pool.
+const MAX_INFLIGHT_IO: u32 = 1024;
+
 /// A connection that goes on from where it was re-reads this many bytes
 /// before it and compares them with the disk: a file changed on the server
 /// (a server that names no version) is caught instead of mixed in.
 const OVERLAP: u64 = 64;
+
+/// How many previously-downloaded bytes immediately precede `table[idx]`,
+/// either within `table[idx]` itself or at the tail of the finished neighbor
+/// segment ending at `table[idx].pos`.
+fn overlap_before(table: &[Segment], idx: usize) -> u64 {
+    let s = &table[idx];
+    let own = s.pos.saturating_sub(s.start);
+    if own > 0 {
+        return own.min(OVERLAP);
+    }
+    if s.pos == 0 {
+        return 0;
+    }
+    table
+        .iter()
+        .find(|prev| prev.end == s.pos && prev.pos == s.pos && prev.done() > 0)
+        .map(|prev| prev.done().min(OVERLAP))
+        .unwrap_or(0)
+}
+
+/// Resets `Segment::reserved` back to `Segment::pos` if an in-flight write is
+/// aborted or errors before updating `pos`.
+struct ReserveGuard<'a> {
+    segs: &'a SegTable,
+    idx: usize,
+    armed: bool,
+}
+
+impl Drop for ReserveGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut table = self.segs.lock_ok();
+            if let Some(s) = table.get_mut(self.idx) {
+                s.reserved = s.pos;
+            }
+        }
+    }
+}
+
+async fn read_at_async(
+    file: &Arc<File>,
+    io_permits: &Arc<tokio::sync::Semaphore>,
+    offset: u64,
+    len: usize,
+) -> anyhow::Result<Vec<u8>> {
+    let permit = io_permits.clone().acquire_owned().await?;
+    let file = file.clone();
+    let buf = tokio::task::spawn_blocking(move || {
+        let mut buf = vec![0u8; len];
+        let res = crate::fileio::read_at(&file, &mut buf, offset);
+        drop(file);
+        drop(permit);
+        res.map(|()| buf)
+    })
+    .await
+    .map_err(|e| anyhow!("disk read task crashed: {e}"))??;
+    Ok(buf)
+}
+
+async fn read_exact_stream(resp: &mut reqwest::Response, len: usize) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        let chunk = match tokio::time::timeout(STALL_TIMEOUT, resp.chunk()).await {
+            Ok(r) => r?,
+            Err(_) => return Err(NetDrop("connection timed out").into()),
+        };
+        let Some(chunk) = chunk else {
+            return Err(NetDrop("connection closed early").into());
+        };
+        let take = (len - out.len()).min(chunk.len());
+        out.extend_from_slice(&chunk[..take]);
+    }
+    Ok(out)
+}
+
+fn validate_partial_response(
+    resp: &reqwest::Response,
+    req_start: u64,
+    req_last: u64,
+    known_total: Option<u64>,
+    allow_larger_end: bool,
+) -> anyhow::Result<()> {
+    let raw = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| anyhow!("server returned missing Content-Range header"))?;
+    let cr = crate::http::parse_content_range(raw)
+        .ok_or_else(|| anyhow!("server returned invalid Content-Range header"))?;
+    if cr.start != req_start {
+        bail!("server returned Content-Range starting at {} instead of {}", cr.start, req_start);
+    }
+    if let Some(known) = known_total {
+        match cr.total {
+            Some(total) if total != known => {
+                bail!("the link now gives another file: not the same file ({total} bytes instead of {known})");
+            }
+            None => bail!("server returned invalid Content-Range (missing total file size)"),
+            _ => {}
+        }
+    }
+    if allow_larger_end {
+        if cr.end < req_last {
+            bail!("server returned Content-Range ending at {} before requested {}", cr.end, req_last);
+        }
+    } else if cr.end != req_last {
+        bail!("server returned Content-Range ending at {} instead of {}", cr.end, req_last);
+    }
+    let expected_len = cr.len().ok_or_else(|| anyhow!("invalid Content-Range length"))?;
+    if let Some(cl) = resp.content_length() {
+        if cl != expected_len {
+            bail!("server returned Content-Length {cl} for Content-Range length {expected_len}");
+        }
+    }
+    Ok(())
+}
 
 /// Asked again at once (not a failure of the connection).
 #[derive(Debug)]
@@ -208,9 +328,9 @@ async fn run_hidden(
     // while it downloads, nobody takes it for the file (it is not yet)
     set_hidden(&job.part_path, true);
 
-    {
+    let (fresh, have) = {
         let mut table = segs.lock_ok();
-        if segmented {
+        let dl = if segmented {
             let total = job.total_size.unwrap_or(0);
             let fresh = table.is_empty() || file.metadata()?.len() == 0 && segments::downloaded(&table) > 0;
             if fresh {
@@ -221,23 +341,85 @@ async fn run_hidden(
                 make_sparse(&file);
                 file.set_len(total)?;
             }
+            for s in table.iter_mut() {
+                s.active = false;
+                // what is there now was made sure of (the last download ended
+                // with it on the disk)
+                s.on_disk = Some(s.pos);
+                s.reserved = s.pos;
+            }
+            let dl = segments::downloaded(&table);
+            progress.bytes.store(job.progress_base + dl, Ordering::Relaxed);
+            (fresh, dl)
         } else {
             // no ranges: always start over with one connection
             file.set_len(0)?;
             *table = vec![Segment::new(0, job.total_size.unwrap_or(u64::MAX))];
-        }
-        for s in table.iter_mut() {
-            s.active = false;
-            // what is there now was made sure of (the last download ended
-            // with it on the disk)
-            s.on_disk = Some(s.pos);
-        }
-        progress
-            .bytes
-            .store(job.progress_base + segments::downloaded(&table), Ordering::Relaxed);
-    }
+            for s in table.iter_mut() {
+                s.active = false;
+                s.on_disk = Some(s.pos);
+                s.reserved = s.pos;
+            }
+            progress.bytes.store(job.progress_base, Ordering::Relaxed);
+            (true, 0)
+        };
+        dl
+    };
 
     let file = Arc::new(file);
+    let io_permits = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_IO as usize));
+
+    // When resuming without any ETag/Last-Modified validator and no pending
+    // segment has an immediate backward overlap (for example segment 0 is still
+    // at 0 while a later segment has finished bytes), verify one already-written
+    // slice before spawning workers.
+    if !fresh && segmented && have > 0 && job.check.version.lock_ok().is_none() {
+        let need_anchor = {
+            let table = segs.lock_ok();
+            let any_overlap = (0..table.len()).any(|i| !table[i].is_finished() && overlap_before(&table, i) > 0);
+            if any_overlap {
+                None
+            } else {
+                table.iter().find(|s| s.done() > 0).map(|s| (s.start, s.done().min(OVERLAP)))
+            }
+        };
+        if let Some((anchor_start, anchor_len)) = need_anchor {
+            if cancel.is_cancelled() {
+                return Err(Cancelled.into());
+            }
+            let anchor_last = anchor_start + anchor_len - 1;
+            let client = crate::http::client_for(&shared.client(), &job.url);
+            let rb = request(&client, &job.url, &job.headers, &job.user_agent)
+                .header(RANGE, format!("bytes={anchor_start}-{anchor_last}"));
+            let mut resp = tokio::select! {
+                r = tokio::time::timeout(HEADERS_TIMEOUT, rb.send_ordered()) => match r {
+                    Ok(r) => r?,
+                    Err(_) => return Err(NetDrop("the server did not answer (timed out)").into()),
+                },
+                _ = cancel.cancelled() => return Err(Cancelled.into()),
+            };
+            let status = resp.status();
+            if crate::http::is_bot_check(&resp) {
+                return Err(anyhow!(HttpStatus(403)).context(crate::http::CAPTCHA));
+            }
+            if status != StatusCode::PARTIAL_CONTENT {
+                if status.is_client_error() || status.is_server_error() {
+                    return Err(HttpStatus(status.as_u16()).into());
+                }
+                bail!("server did not accept the byte range (HTTP {})", status.as_u16());
+            }
+            validate_partial_response(&resp, anchor_start, anchor_last, job.total_size, false)?;
+            let remote = tokio::select! {
+                r = read_exact_stream(&mut resp, anchor_len as usize) => r?,
+                _ = cancel.cancelled() => return Err(Cancelled.into()),
+            };
+            let disk = read_at_async(&file, &io_permits, anchor_start, anchor_len as usize).await?;
+            if disk[..] != remote[..] {
+                return Err(FileChanged.into());
+            }
+        }
+    }
+
     let child = cancel.child_token();
     let crew = Arc::new(Mutex::new(Crew::default()));
     let wanted = {
@@ -261,6 +443,7 @@ async fn run_hidden(
             segs: segs.clone(),
             progress: progress.clone(),
             file: file.clone(),
+            io_permits: io_permits.clone(),
             cancel: child.clone(),
             segmented,
             crew: crew.clone(),
@@ -358,11 +541,15 @@ async fn run_hidden(
             }
         }
     }
-    if file.sync_all().is_ok() {
+    // Drain all in-flight blocking I/O tasks before final sync and return.
+    let _ = io_permits.acquire_many(MAX_INFLIGHT_IO).await;
+    let f = file.clone();
+    if tokio::task::spawn_blocking(move || f.sync_all().is_ok()).await.unwrap_or(false) {
         for s in segs.lock_ok().iter_mut() {
             s.on_disk = None;
         }
     }
+    drop(file);
 
     if cancel.is_cancelled() {
         return Err(Cancelled.into());
@@ -482,7 +669,7 @@ fn retry_after_of(resp: &reqwest::Response) -> Option<u64> {
 fn has_work(segs: &SegTable, min_split: u64) -> bool {
     let t = segs.lock_ok();
     let min = min_split.clamp(1, TAIL_SPLIT) * 2;
-    t.iter().any(|s| !s.is_finished() && (!s.active || s.remaining() >= min))
+    t.iter().any(|s| !s.is_finished() && (!s.active || s.split_remaining() >= min))
 }
 
 struct Worker {
@@ -491,6 +678,7 @@ struct Worker {
     segs: SegTable,
     progress: Arc<Progress>,
     file: Arc<File>,
+    io_permits: Arc<tokio::sync::Semaphore>,
     cancel: CancellationToken,
     segmented: bool,
     crew: Arc<Mutex<Crew>>,
@@ -607,6 +795,7 @@ impl Worker {
                 let mut table = self.segs.lock_ok();
                 if let Some(s) = table.get_mut(idx) {
                     s.active = false;
+                    s.reserved = s.pos;
                 }
             }
             result?;
@@ -732,6 +921,7 @@ impl Worker {
                         let s = &mut table[idx];
                         self.progress.bytes.fetch_sub(s.done(), Ordering::Relaxed);
                         s.pos = s.start;
+                        s.reserved = s.start;
                         let _ = self.file.set_len(0);
                     }
                     let made_again = format!("{e:#}").contains("slow connection");
@@ -755,9 +945,10 @@ impl Worker {
     }
 
     async fn fetch_once(&self, idx: usize) -> anyhow::Result<()> {
-        let (start, pos, end) = {
+        let (pos, end, prev_overlap) = {
             let table = self.segs.lock_ok();
-            (table[idx].start, table[idx].pos, table[idx].end)
+            let s = &table[idx];
+            (s.pos, s.end, overlap_before(&table, idx))
         };
         if pos >= end {
             return Ok(());
@@ -770,9 +961,9 @@ impl Worker {
         // the first part of a new download: from the answer kept since the look
         let opened = if pos == 0 { self.job.check.opening.lock_ok().take() } else { None };
         let was_opened = opened.is_some();
-        // going on inside a part: the last bytes before are asked again and
-        // compared with what is on the disk
-        let back = if self.segmented && !was_opened { pos.saturating_sub(start).min(OVERLAP) } else { 0 };
+        // going on inside a part (or right after a finished neighbor segment):
+        // the last bytes before are asked again and compared with what is on disk
+        let back = if self.segmented && !was_opened { prev_overlap } else { 0 };
         let version = self.job.check.version.lock_ok().clone();
         let mut resp = match opened {
             Some(r) => r,
@@ -817,37 +1008,42 @@ impl Worker {
                 // came back, so it is another version - or the same file
                 // under another name on another server of the same site
                 if status == StatusCode::OK && version.is_some() {
-                    let theirs = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(|s| s.trim().to_string());
+                    let ver = version.as_deref().unwrap();
                     let same_size = resp.content_length().is_some() && resp.content_length() == self.job.total_size;
-                    if same_size && theirs != version {
-                        // each server of the site names it its own way: asked
-                        // again without the name (the bytes before are still compared)
-                        *self.job.check.version.lock_ok() = None;
-                        return Err(Again("asked again without the version check").into());
-                    }
                     if !same_size {
                         return Err(FileChanged.into());
                     }
+                    if !crate::http::is_strong_etag(ver) {
+                        // Validator was Last-Modified: a 200 OK to If-Range means the representation changed.
+                        return Err(FileChanged.into());
+                    }
+                    let theirs = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(|s| s.trim().to_string());
+                    if theirs.as_deref() == Some(ver) {
+                        bail!("server did not accept the byte range (HTTP 200)");
+                    }
+                    let (seg0_done, any_done) = {
+                        let table = self.segs.lock_ok();
+                        let s0 = table.iter().find(|s| s.start == 0).map(|s| s.done()).unwrap_or(0);
+                        (s0, segments::downloaded(&table) > 0)
+                    };
+                    if seg0_done > 0 {
+                        let k = seg0_done.min(OVERLAP) as usize;
+                        let head = read_exact_stream(&mut resp, k).await?;
+                        let disk = read_at_async(&self.file, &self.io_permits, 0, k).await?;
+                        if disk[..] != head[..] {
+                            return Err(FileChanged.into());
+                        }
+                    } else if any_done && back == 0 {
+                        return Err(FileChanged.into());
+                    }
+                    // each server of the site names it its own way: asked
+                    // again without the name after byte-0 verification
+                    *self.job.check.version.lock_ok() = None;
+                    return Err(Again("asked again without the version check").into());
                 }
                 bail!("server did not accept the byte range (HTTP {})", status.as_u16());
             }
-            // the part must be the one asked for (and of the same file):
-            // anything else is never written
-            if let Some((start, total)) = resp
-                .headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_content_range)
-            {
-                if start != pos - back {
-                    return Err(NetDrop("the server sent another part of the file").into());
-                }
-                if let (Some(total), Some(known)) = (total, self.job.total_size) {
-                    if total != known {
-                        bail!("the link now gives another file: not the same file ({total} bytes instead of {known})");
-                    }
-                }
-            }
+            validate_partial_response(&resp, pos - back, req_end - 1, self.job.total_size, was_opened)?;
         } else if !status.is_success() {
             return Err(HttpStatus(status.as_u16()).into());
         }
@@ -868,8 +1064,7 @@ impl Worker {
             if compare > 0 {
                 let k = compare.min(chunk.len() as u64);
                 let at = pos - compare;
-                let mut disk = vec![0u8; k as usize];
-                crate::fileio::read_at(&self.file, &mut disk, at)?;
+                let disk = read_at_async(&self.file, &self.io_permits, at, k as usize).await?;
                 if disk[..] != chunk[..k as usize] {
                     return Err(FileChanged.into());
                 }
@@ -914,20 +1109,51 @@ impl Worker {
             }
             self.shared.limiter.acquire(chunk.len()).await;
             self.job.limiter.acquire(chunk.len()).await;
-            let finished = {
+            // Reserve `[write_pos, write_pos + take)` under the segment-table
+            // lock, then perform blocking positional I/O on the blocking pool
+            // with the lock dropped so concurrent workers/splits never stall.
+            let write_slot = {
                 let mut table = self.segs.lock_ok();
                 let s = &mut table[idx];
                 // `end` may have moved down because another worker split us
                 let stop = s.end.min(req_end);
                 let room = stop.saturating_sub(s.pos);
                 let take = (chunk.len() as u64).min(room) as usize;
-                if take > 0 {
-                    write_at(&self.file, &chunk[..take], s.pos)?;
-                    s.pos += take as u64;
-                    self.progress.bytes.fetch_add(take as u64, Ordering::Relaxed);
-                    self.progress.online();
+                if take == 0 {
+                    if s.pos >= stop {
+                        return Ok(());
+                    }
+                    None
+                } else {
+                    let write_pos = s.pos;
+                    s.reserved = write_pos + take as u64;
+                    Some((write_pos, take))
                 }
-                s.pos >= stop
+            };
+            let Some((write_pos, take)) = write_slot else {
+                continue;
+            };
+            let mut guard = ReserveGuard { segs: &self.segs, idx, armed: true };
+            let permit = self.io_permits.clone().acquire_owned().await?;
+            let file = self.file.clone();
+            let data = chunk.slice(..take);
+            tokio::task::spawn_blocking(move || {
+                let res = write_at(&file, &data, write_pos);
+                drop(file);
+                drop(permit);
+                res
+            })
+            .await
+            .map_err(|e| anyhow!("disk write task crashed: {e}"))??;
+            let finished = {
+                let mut table = self.segs.lock_ok();
+                let s = &mut table[idx];
+                s.pos = write_pos + take as u64;
+                s.reserved = s.pos;
+                guard.armed = false;
+                self.progress.bytes.fetch_add(take as u64, Ordering::Relaxed);
+                self.progress.online();
+                s.pos >= s.end.min(req_end)
             };
             if finished {
                 return Ok(()); // dropping `resp` closes the connection
@@ -947,15 +1173,6 @@ impl Worker {
             Err(NetDrop("connection closed early").into())
         }
     }
-}
-
-/// "bytes 100-199/1000" -> (100, Some(1000)); "bytes 100-199/*" -> (100, None)
-fn parse_content_range(v: &str) -> Option<(u64, Option<u64>)> {
-    let rest = v.trim().strip_prefix("bytes")?.trim_start();
-    let (range, total) = rest.split_once('/')?;
-    let start = range.split_once('-')?.0.trim().parse().ok()?;
-    let total = total.trim().parse().ok();
-    Some((start, total))
 }
 
 #[cfg(test)]
@@ -987,13 +1204,13 @@ mod learned_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_content_range;
+    use crate::http::{parse_content_range, ContentRange};
 
     #[test]
     fn content_range() {
-        assert_eq!(parse_content_range("bytes 100-199/1000"), Some((100, Some(1000))));
-        assert_eq!(parse_content_range("bytes 0-0/*"), Some((0, None)));
-        assert_eq!(parse_content_range(" bytes  5-9/10 "), Some((5, Some(10))));
+        assert_eq!(parse_content_range("bytes 100-199/1000"), Some(ContentRange { start: 100, end: 199, total: Some(1000) }));
+        assert_eq!(parse_content_range("bytes 0-0/*"), Some(ContentRange { start: 0, end: 0, total: None }));
+        assert_eq!(parse_content_range(" bytes  5-9/10 "), Some(ContentRange { start: 5, end: 9, total: Some(10) }));
         assert_eq!(parse_content_range("bytes */1000"), None);
         assert_eq!(parse_content_range("items 1-2/3"), None);
     }
