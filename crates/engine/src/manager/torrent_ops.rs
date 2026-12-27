@@ -302,9 +302,14 @@ impl Manager {
                     .filter(|f| !f.selected && inside(&f.path, &rec.save_dir) && f.path.is_file() && !existed.contains(&f.path))
                     .map(|f| f.path.clone())
                     .collect();
-                // it shares for the time (or the ratio) of Options, then it
-                // is forgotten (no sharing wanted: forgotten now)
-                self.torrents.share_then_forget(&gid, settings.torrent_seed_minutes, settings.torrent_seed_ratio, leftovers);
+                // If seeding is disabled, forget the torrent and remove unchecked
+                // leftover files before reporting Completed.
+                if settings.torrent_seed_minutes == 0 && settings.torrent_seed_ratio <= 0.0 {
+                    self.torrents.forget(&gid).await;
+                    bt::remove_leftovers(&leftovers).await;
+                } else {
+                    self.torrents.share_then_forget(&gid, settings.torrent_seed_minutes, settings.torrent_seed_ratio, leftovers);
+                }
                 return Ok(());
             }
         }

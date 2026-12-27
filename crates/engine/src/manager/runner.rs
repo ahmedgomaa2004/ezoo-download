@@ -263,7 +263,12 @@ impl Manager {
             let h = segments::downloaded(&table);
             (!table.is_empty() && h > 0, h)
         };
-        if is_unexpected_page_for(&p, &rec.file_name) {
+        let check_name = if rec.auto_name && !had_partial && rec.downloaded == 0 {
+            &p.file_name
+        } else {
+            &rec.file_name
+        };
+        if is_unexpected_page_for(&p, check_name) {
             anyhow::bail!(
                 "the address opens a web page, not a file (the link may have expired - use \"Refresh download address\")"
             );
@@ -280,17 +285,32 @@ impl Manager {
         let validator_changed = (same_place && etag_changed)
             || ((rec.etag.is_none() || p.etag.is_none()) && time_changed);
         if had_partial {
-            if let Some(old_size) = rec.total_size {
-                let is_error_body = is_unexpected_error_body_for(&p, &rec.file_name)
-                    && (p.total_size != Some(old_size) || !p.resumable);
-                let lost_resume_small = rec.resumable && !p.resumable && p.total_size != Some(old_size);
-                let size_mismatch = p.total_size != Some(old_size)
-                    && (p.total_size.is_none_or(|n| n < have) || !(validator_changed && p.resumable));
-                if is_error_body || lost_resume_small || size_mismatch {
-                    anyhow::bail!(
-                        "the server returned a different response ({} instead of {old_size} bytes) - your partial download was kept; use \"Refresh download address\" to resume",
-                        p.total_size.map(|n| n.to_string()).unwrap_or_else(|| "unknown size".into())
-                    );
+            match rec.total_size {
+                Some(old_size) => {
+                    let is_error_body = is_unexpected_error_body_for(&p, &rec.file_name)
+                        && (p.total_size != Some(old_size) || !p.resumable);
+                    let lost_resume_small = rec.resumable && !p.resumable && p.total_size != Some(old_size);
+                    let size_mismatch = p.total_size != Some(old_size)
+                        && (p.total_size.is_none_or(|n| n < have) || !(validator_changed && p.resumable));
+                    if is_error_body || lost_resume_small || size_mismatch {
+                        anyhow::bail!(
+                            "the server returned a different response ({} instead of {old_size} bytes) - your partial download was kept; use \"Refresh download address\" to resume",
+                            p.total_size.map(|n| n.to_string()).unwrap_or_else(|| "unknown size".into())
+                        );
+                    }
+                }
+                None => {
+                    let is_error_body = is_unexpected_error_body_for(&p, &rec.file_name);
+                    let smaller_than_have = p.total_size.is_some_and(|n| n < have);
+                    if is_error_body || smaller_than_have {
+                        anyhow::bail!(
+                            "the server returned a different response ({} instead of at least {have} bytes) - your partial download was kept; use \"Refresh download address\" to resume",
+                            p.total_size.map(|n| n.to_string()).unwrap_or_else(|| "unknown size".into())
+                        );
+                    }
+                    // Non-error binary responses (unknown size or >= have) are allowed
+                    // through to restart cleanly because non-resumable streams cannot
+                    // resume mid-stream once the real file returns.
                 }
             }
         }

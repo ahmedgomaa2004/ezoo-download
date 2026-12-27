@@ -502,3 +502,103 @@ async fn expired_link_on_resume_preserves_partial_download_issue_70() {
     assert_eq!(std::fs::read(&done.save_path).unwrap(), *payload);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expired_link_on_resume_preserves_unknown_size_partial_download_issue_70() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        RealStream,
+        ExpiredJson,
+    }
+    let size = 512 * 1024usize;
+    let payload = Arc::new(data_bytes(size, 9));
+    let mode = Arc::new(Mutex::new(Mode::RealStream));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (d, m) = (payload.clone(), mode.clone());
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            let (d, m) = (d.clone(), m.clone());
+            tokio::spawn(async move {
+                let (r, mut w) = sock.into_split();
+                let mut r = BufReader::new(r);
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).await.unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let cur = *m.lock().unwrap();
+                match cur {
+                    Mode::RealStream => {
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n";
+                        if w.write_all(head.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        for chunk in d.chunks(8192) {
+                            if w.write_all(chunk).await.is_err() {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }
+                    Mode::ExpiredJson => {
+                        let body = br#"{"error":"link_expired","code":410}"#;
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = w.write_all(head.as_bytes()).await;
+                        let _ = w.write_all(body).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let root = std::env::temp_dir().join(format!("ezoo-int-issue70-nosize-{}-{port}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mgr = Manager::new(tokio::runtime::Handle::current(), root.join("app")).unwrap();
+    let id = mgr.add(NewDownload {
+        url: format!("http://127.0.0.1:{port}/stream.bin"),
+        save_dir: Some(root.join("out")),
+        file_name: Some("stream.bin".into()),
+        connections: Some(1),
+        start: true,
+        ..Default::default()
+    });
+    for _ in 0..400 {
+        if mgr.get(id).map(|v| v.downloaded >= 128 * 1024).unwrap_or(false) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    mgr.pause(id);
+    for _ in 0..200 {
+        if mgr.get(id).unwrap().status == Status::Paused {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let paused = mgr.get(id).unwrap();
+    let before_bytes = paused.downloaded;
+    assert!(before_bytes >= 128 * 1024, "expected >=128 KiB downloaded before pause, got {before_bytes}");
+    assert_eq!(paused.total_size, None, "test requires unknown initial total_size");
+
+    // Expired link returning small JSON error must NOT wipe partial state or mark Completed
+    *mode.lock().unwrap() = Mode::ExpiredJson;
+    mgr.start(id);
+    let v_json = wait_mgr(&mgr, id).await;
+    assert_eq!(v_json.status, Status::Failed, "must fail, never mark Completed with JSON error");
+    assert_eq!(v_json.total_size, None);
+    assert_eq!(v_json.downloaded, before_bytes);
+
+    // Server returns real unknown-size stream -> restart completes with exact bytes
+    *mode.lock().unwrap() = Mode::RealStream;
+    mgr.start(id);
+    let done = wait_mgr(&mgr, id).await;
+    assert_eq!(done.status, Status::Completed, "{:?}", done.error);
+    assert_eq!(std::fs::read(&done.save_path).unwrap(), *payload);
+    let _ = std::fs::remove_dir_all(&root);
+}

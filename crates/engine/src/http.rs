@@ -914,7 +914,7 @@ pub(crate) fn format_http_date(dt: chrono::DateTime<chrono::Utc>) -> String {
 /// Strong ETags per RFC 9110 are double-quoted without a `W/` weak prefix.
 pub(crate) fn is_strong_etag(v: &str) -> bool {
     let s = v.trim();
-    s.len() >= 2 && s.starts_with('"') && s.ends_with('"')
+    s.len() >= 3 && s.starts_with('"') && s.ends_with('"')
 }
 
 /// Where a page leads (wait, address, cookies it set).
@@ -1340,6 +1340,7 @@ mod passing_tests {
         assert!(!is_strong_etag("w/\"abc\""));
         assert!(!is_strong_etag("abc"));
         assert!(!is_strong_etag("\""));
+        assert!(!is_strong_etag("\"\""));
 
         let dt = chrono::DateTime::parse_from_rfc2822("Wed, 21 Oct 2015 07:28:00 GMT")
             .unwrap()

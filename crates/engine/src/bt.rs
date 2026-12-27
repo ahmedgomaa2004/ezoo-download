@@ -750,19 +750,39 @@ impl Torrents {
                 if done {
                     if me.sharing.lock_ok().get(&gid) == Some(&turn) {
                         me.forget(&gid).await;
-                        for f in &leftovers {
-                            if std::fs::remove_file(f).is_ok() {
-                                if let Some(dir) = f.parent() {
-                                    let _ = std::fs::remove_dir(dir); // only when empty
-                                }
-                            }
-                        }
+                        remove_leftovers(&leftovers).await;
                     }
                     return;
                 }
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
         });
+    }
+}
+
+/// Delete unselected torrent leftover files (retrying briefly on Windows when
+/// librqbit has just released a file handle) and remove now-empty parent folders.
+pub(crate) async fn remove_leftovers(leftovers: &[PathBuf]) {
+    for f in leftovers {
+        let mut removed = false;
+        for _ in 0..10 {
+            match std::fs::remove_file(f) {
+                Ok(()) => {
+                    removed = true;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(_) => break,
+            }
+        }
+        if removed {
+            if let Some(dir) = f.parent() {
+                let _ = std::fs::remove_dir(dir); // only when empty
+            }
+        }
     }
 }
 
