@@ -1015,6 +1015,7 @@ export component SchedulerDialog inherits ThemedWindow {
     in-out property <string> folder;
     in-out property <int> when-done;
     in-out property <bool> open-when-done;
+    in-out property <bool> remove-completed: true;
     in property <[PairRow]> files;
     in-out property <int> file-current: -1;
     in property <string> message;
@@ -1371,6 +1372,10 @@ export component SchedulerDialog inherits ThemedWindow {
                     CheckBox {
                         text: @tr("Open each file when it has finished downloading");
                         checked <=> root.open-when-done;
+                    }
+                    CheckBox {
+                        text: @tr("Automatically remove completed downloads from this queue");
+                        checked <=> root.remove-completed;
                     }
                 }
             }

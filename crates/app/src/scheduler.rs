@@ -23,7 +23,10 @@ fn queue_rows(ui: &Ui) -> Vec<QueueRow> {
         .map(|q| QueueRow {
             id: q.id as i32,
             name: q.name.clone().into(),
-            count: views.iter().filter(|v| v.queue == Some(q.id) && v.status != Status::Completed).count() as i32,
+            count: views
+                .iter()
+                .filter(|v| v.queue == Some(q.id) && (!q.remove_completed || v.status != Status::Completed))
+                .count() as i32,
             running: ui.ctx.mgr.queue_running(q.id),
         })
         .collect()
@@ -83,6 +86,7 @@ fn select(ui: &Ui, d: &SchedulerDialog, id: u64) {
     d.set_folder(q.folder.as_ref().map(|p| p.display().to_string()).unwrap_or_default().into());
     d.set_when_done(q.after_done.index());
     d.set_open_when_done(q.open_when_done);
+    d.set_remove_completed(q.remove_completed);
     d.set_file_current(-1);
     fill_files(ui, d);
 }
@@ -166,6 +170,7 @@ fn read(d: &SchedulerDialog, mut q: QueueDef) -> Result<QueueDef, String> {
     q.folder = (!folder.is_empty()).then(|| PathBuf::from(folder));
     q.after_done = AfterDone::from_index(d.get_when_done());
     q.open_when_done = d.get_open_when_done();
+    q.remove_completed = d.get_remove_completed();
     Ok(q)
 }
 

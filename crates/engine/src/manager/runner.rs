@@ -136,7 +136,11 @@ impl Manager {
                             e.rec.headers.referer.clone(),
                         ));
                         action = std::mem::take(&mut e.rec.on_complete);
-                        open_file = e.rec.queue.and_then(|q| settings.queue(q)).map(|q| q.open_when_done).unwrap_or(false);
+                        let queue_def = e.rec.queue.and_then(|q| settings.queue(q));
+                        open_file = queue_def.map(|q| q.open_when_done).unwrap_or(false);
+                        if queue_def.map(|q| q.remove_completed).unwrap_or(false) {
+                            e.rec.queue = None;
+                        }
                     }
                     Err(err) if cancel.is_cancelled() || err.is::<Cancelled>() => {
                         if e.rec.status.is_running() {
