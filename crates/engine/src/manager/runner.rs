@@ -258,7 +258,17 @@ impl Manager {
                 (p, answer)
             }
         };
-        if p.is_web_page() && rec.downloaded == 0 && segs.lock_ok().is_empty() {
+        let (had_partial, have) = {
+            let table = segs.lock_ok();
+            let h = segments::downloaded(&table);
+            (!table.is_empty() && h > 0, h)
+        };
+        let check_name = if rec.auto_name && !had_partial && rec.downloaded == 0 {
+            &p.file_name
+        } else {
+            &rec.file_name
+        };
+        if is_unexpected_page_for(&p, check_name) {
             anyhow::bail!(
                 "the address opens a web page, not a file (the link may have expired - use \"Refresh download address\")"
             );
@@ -269,22 +279,59 @@ impl Manager {
             same_file(&p, rec.total_size)?;
             self.relink.lock_ok().remove(&id);
         }
-        {
-            let mut table = segs.lock_ok();
-            let changed = rec.total_size.is_some() && p.total_size != rec.total_size;
-            // the same address now gives another version of the file (its
-            // "ETag" or date changed): the parts already there are of the
-            // old one, so it starts again rather than mixing the two
-            let same_place = rec.final_url.as_deref() == Some(p.final_url.as_str());
-            let other_version = !table.is_empty()
-                && same_place
-                && ((rec.etag.is_some() && p.etag.is_some() && rec.etag != p.etag)
-                    || (rec.etag.is_none() && rec.server_time.is_some() && p.last_modified.is_some() && rec.server_time != p.last_modified));
-            if changed || other_version || !p.resumable {
-                table.clear();
+        let same_place = rec.final_url.as_deref() == Some(p.final_url.as_str());
+        let etag_changed = rec.etag.is_some() && p.etag.is_some() && rec.etag != p.etag;
+        let time_changed = rec.server_time.is_some() && p.last_modified.is_some() && rec.server_time != p.last_modified;
+        let validator_changed = (same_place && etag_changed)
+            || ((rec.etag.is_none() || p.etag.is_none()) && time_changed);
+        if had_partial {
+            match rec.total_size {
+                Some(old_size) => {
+                    let is_error_body = is_unexpected_error_body_for(&p, &rec.file_name)
+                        && (p.total_size != Some(old_size) || !p.resumable);
+                    let lost_resume_small = rec.resumable && !p.resumable && p.total_size != Some(old_size);
+                    let size_mismatch = p.total_size != Some(old_size)
+                        && (p.total_size.is_none_or(|n| n < have) || !(validator_changed && p.resumable));
+                    if is_error_body || lost_resume_small || size_mismatch {
+                        anyhow::bail!(
+                            "the server returned a different response ({} instead of {old_size} bytes) - your partial download was kept; use \"Refresh download address\" to resume",
+                            p.total_size.map(|n| n.to_string()).unwrap_or_else(|| "unknown size".into())
+                        );
+                    }
+                }
+                None => {
+                    let is_error_body = is_unexpected_error_body_for(&p, &rec.file_name);
+                    let smaller_than_have = p.total_size.is_some_and(|n| n < have);
+                    if is_error_body || smaller_than_have {
+                        anyhow::bail!(
+                            "the server returned a different response ({} instead of at least {have} bytes) - your partial download was kept; use \"Refresh download address\" to resume",
+                            p.total_size.map(|n| n.to_string()).unwrap_or_else(|| "unknown size".into())
+                        );
+                    }
+                    // Non-error binary responses (unknown size or >= have) are allowed
+                    // through to restart cleanly because non-resumable streams cannot
+                    // resume mid-stream once the real file returns.
+                }
             }
         }
-        rec.etag = p.etag.clone().or(rec.etag.take());
+        let reset = {
+            let mut table = segs.lock_ok();
+            let changed = rec.total_size.is_some() && p.total_size != rec.total_size;
+            let other_version = !table.is_empty() && validator_changed;
+            if changed || other_version || !p.resumable {
+                table.clear();
+                true
+            } else {
+                false
+            }
+        };
+        if reset {
+            rec.etag = p.etag.clone();
+            rec.server_time = p.last_modified;
+        } else {
+            rec.etag = p.etag.clone().or(rec.etag.take());
+            rec.server_time = p.last_modified.or(rec.server_time);
+        }
         if rec.checksum.is_none() {
             rec.checksum = p.digest.as_deref().and_then(crate::checksum::Expected::parse).map(|e| e.text());
         }
@@ -299,7 +346,6 @@ impl Manager {
         rec.total_size = p.total_size;
         rec.resumable = p.resumable;
         rec.kind = p.kind;
-        rec.server_time = p.last_modified.or(rec.server_time);
         rec.connections = settings.connections_for(&p.final_url, rec.connections);
         // where it was to go when this start began (the user may choose
         // another name / folder meanwhile, in "Download File Info")
@@ -356,6 +402,10 @@ impl Manager {
         let part = rec.part_path();
         match rec.kind {
             DownloadKind::Http => {
+                let validator = rec
+                    .etag
+                    .clone()
+                    .or_else(|| rec.server_time.map(http::format_http_date));
                 let job = HttpJob {
                     url: rec.request_url().to_string(),
                     headers: rec.headers.clone(),
@@ -369,7 +419,7 @@ impl Manager {
                     progress_base: 0,
                     max_request: http_download::max_request_for(rec.request_url()),
                     limiter: limiter.clone(),
-                    check: http_download::FileCheck::new(rec.etag.clone(), opening.take()),
+                    check: http_download::FileCheck::new(validator, opening.take()),
                 };
                 http_download::run(self.shared.clone(), job.clone(), segs.clone(), progress.clone(), cancel.clone()).await?;
                 // a packed file (RAR, ZIP, 7z...) never has long runs of empty
@@ -743,6 +793,8 @@ impl Manager {
                 });
             }
 
+            let video_validator = vp.etag.clone().or_else(|| vp.last_modified.map(http::format_http_date));
+            let audio_validator = ap.etag.clone().or_else(|| ap.last_modified.map(http::format_http_date));
             let video_job = HttpJob {
                 url: vp.final_url.clone(),
                 headers: rec.headers.clone(),
@@ -756,7 +808,7 @@ impl Manager {
                 progress_base: 0,
                 max_request: http_download::max_request_for(&vp.final_url),
                 limiter: limiter.clone(),
-                check: Default::default(),
+                check: http_download::FileCheck::new(video_validator, None),
             };
             http_download::run(self.shared.clone(), video_job.clone(), segs.clone(), progress.clone(), cancel.clone())
                 .await?;
@@ -768,6 +820,7 @@ impl Manager {
                 part_path: rec.audio_part_path(),
                 progress_base: video_bytes,
                 max_request: http_download::max_request_for(&ap.final_url),
+                check: http_download::FileCheck::new(audio_validator, None),
                 ..video_job
             };
             http_download::run(self.shared.clone(), audio_job, audio_segs.clone(), progress.clone(), cancel.clone())
@@ -896,5 +949,19 @@ pub(super) async fn cut_source(
         let _ = std::fs::remove_file(&work.joined);
     }
     result
+}
+
+fn is_unexpected_page_for(p: &ProbeResult, saved_file_name: &str) -> bool {
+    let ct = p.content_type.as_deref().unwrap_or("").to_ascii_lowercase();
+    let ext = filename::extension(saved_file_name);
+    p.is_web_page() || (ct.starts_with("text/html") && !matches!(ext.as_str(), "htm" | "html" | "mht" | "mhtml"))
+}
+
+fn is_unexpected_error_body_for(p: &ProbeResult, saved_file_name: &str) -> bool {
+    let ct = p.content_type.as_deref().unwrap_or("").to_ascii_lowercase();
+    let ext = filename::extension(saved_file_name);
+    (ct.starts_with("text/plain") && !matches!(ext.as_str(), "txt" | "log" | "csv" | "md" | "srt" | "vtt"))
+        || (ct.starts_with("application/json") && ext != "json")
+        || ((ct.starts_with("application/xml") || ct.starts_with("text/xml")) && ext != "xml")
 }
 

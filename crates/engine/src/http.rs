@@ -856,6 +856,67 @@ async fn probe_once(client: &Client, url: &str, headers: &RequestHeaders, defaul
     bail!("the link opens one web page after another, not a file")
 }
 
+/// Parsed RFC 9110 `Content-Range` byte range (`bytes start-end/total` or `bytes start-end/*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContentRange {
+    pub start: u64,
+    pub end: u64,
+    pub total: Option<u64>,
+}
+
+impl ContentRange {
+    pub fn len(self) -> Option<u64> {
+        self.end.checked_sub(self.start)?.checked_add(1)
+    }
+}
+
+/// Parse a strict RFC 9110 `Content-Range` header value.
+/// Rejects missing/non-space units, unsatisfied ranges (`bytes */N`),
+/// inverted bounds (`start > end`), and `end >= total`.
+pub(crate) fn parse_content_range(v: &str) -> Option<ContentRange> {
+    let trimmed = v.trim();
+    if trimmed.len() < 6 || !trimmed[..5].eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let after_unit = &trimmed[5..];
+    if !after_unit.starts_with(|c: char| c.is_ascii_whitespace()) {
+        return None;
+    }
+    let rest = after_unit.trim_start();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_str, end_str) = range_part.trim().split_once('-')?;
+    let parse_digits = |s: &str| -> Option<u64> {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok())?
+    };
+    let start = parse_digits(start_str)?;
+    let end = parse_digits(end_str)?;
+    if start > end {
+        return None;
+    }
+    let total_str = total_part.trim();
+    let total = if total_str == "*" {
+        None
+    } else {
+        let t = parse_digits(total_str)?;
+        if end >= t {
+            return None;
+        }
+        Some(t)
+    };
+    Some(ContentRange { start, end, total })
+}
+
+/// Format a UTC timestamp as an RFC 9110 IMF-fixdate for `If-Range`.
+pub(crate) fn format_http_date(dt: chrono::DateTime<chrono::Utc>) -> String {
+    dt.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+}
+
+/// Strong ETags per RFC 9110 are double-quoted without a `W/` weak prefix.
+pub(crate) fn is_strong_etag(v: &str) -> bool {
+    let s = v.trim();
+    s.len() >= 3 && s.starts_with('"') && s.ends_with('"')
+}
+
 /// Where a page leads (wait, address, cookies it set).
 type PageNext = (Duration, url::Url, Vec<String>);
 
@@ -924,19 +985,33 @@ async fn probe_at(
         .get(reqwest::header::ETAG)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && !s.starts_with("W/"));
+        .filter(|s| is_strong_etag(s));
 
-    let (total_size, resumable, from_zero) = if status == StatusCode::PARTIAL_CONTENT {
-        // "bytes 0-123455/123456"
-        let range = h.get(CONTENT_RANGE).and_then(|v| v.to_str().ok()).unwrap_or("");
-        let total = range.rsplit('/').next().and_then(|s| s.trim().parse::<u64>().ok());
-        let start = range.trim().strip_prefix("bytes").and_then(|r| r.trim().split('-').next()).and_then(|s| s.trim().parse::<u64>().ok());
-        (total, total.is_some(), start == Some(0))
+    let (total_size, resumable, from_zero, keep_full) = if status == StatusCode::PARTIAL_CONTENT {
+        // Require a valid Content-Range starting at 0 with a known total and
+        // matching Content-Length before enabling segmented resume.
+        let cr = h
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range);
+        let len_ok = |cr: ContentRange| match (resp.content_length(), cr.len()) {
+            (Some(cl), Some(exp)) => cl == exp,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        match cr {
+            Some(cr) if cr.start == 0 && cr.total.is_some() && len_ok(cr) => {
+                let total = cr.total.unwrap();
+                let keep_full = cr.end.checked_add(1) == Some(total);
+                (Some(total), true, true, keep_full)
+            }
+            _ => (None, false, false, false),
+        }
     } else {
         // the whole file came, not a part: whatever "Accept-Ranges" says,
         // this server did not take a byte range, so one connection and no
         // resume (parts it would not honour were made again and again)
-        (resp.content_length(), false, true)
+        (resp.content_length(), false, true, true)
     };
 
     let named = h.get(CONTENT_DISPOSITION).is_some();
@@ -1003,8 +1078,8 @@ async fn probe_at(
         }
     }
     // kept for the download: a file (not a page, not a stream list) whose
-    // answer starts at its first byte
-    let keepable = kind == DownloadKind::Http && from_zero && !look.is_web_page();
+    // answer starts at its first byte and covers the full resource
+    let keepable = kind == DownloadKind::Http && from_zero && keep_full && !look.is_web_page();
     Ok((look, keepable.then_some(resp), None))
 }
 
@@ -1232,5 +1307,44 @@ mod passing_tests {
         // soon at first, never more than a minute
         assert_eq!(retry_delay(1).as_secs(), 3);
         assert_eq!(retry_delay(20).as_secs(), 60);
+    }
+
+    #[test]
+    fn strict_content_range_and_validators() {
+        assert_eq!(
+            parse_content_range("bytes 100-199/1000"),
+            Some(ContentRange { start: 100, end: 199, total: Some(1000) })
+        );
+        assert_eq!(
+            parse_content_range("BYTES  0-0/*"),
+            Some(ContentRange { start: 0, end: 0, total: None })
+        );
+        assert_eq!(
+            parse_content_range(" bytes  5-9/10 "),
+            Some(ContentRange { start: 5, end: 9, total: Some(10) })
+        );
+        assert_eq!(ContentRange { start: 5, end: 9, total: Some(10) }.len(), Some(5));
+        assert_eq!(parse_content_range("bytes0-1/2"), None);
+        assert_eq!(parse_content_range("bytes */1000"), None);
+        assert_eq!(parse_content_range("items 1-2/3"), None);
+        assert_eq!(parse_content_range("bytes 10-5/100"), None);
+        assert_eq!(parse_content_range("bytes 0-100/100"), None);
+        assert_eq!(parse_content_range("bytes 0-0/0"), None);
+        assert_eq!(parse_content_range("bytes +0-1/2"), None);
+        assert_eq!(parse_content_range("bytes bad-range/1000"), None);
+        assert_eq!(parse_content_range("bytes 1-2/3/4"), None);
+
+        assert!(is_strong_etag("\"abc\""));
+        assert!(is_strong_etag(" \"v1\" "));
+        assert!(!is_strong_etag("W/\"abc\""));
+        assert!(!is_strong_etag("w/\"abc\""));
+        assert!(!is_strong_etag("abc"));
+        assert!(!is_strong_etag("\""));
+        assert!(!is_strong_etag("\"\""));
+
+        let dt = chrono::DateTime::parse_from_rfc2822("Wed, 21 Oct 2015 07:28:00 GMT")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(format_http_date(dt), "Wed, 21 Oct 2015 07:28:00 GMT");
     }
 }

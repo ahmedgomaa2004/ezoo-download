@@ -25,11 +25,22 @@ pub struct Segment {
     /// None = all of `pos` is on the disk (runtime only).
     #[serde(skip)]
     pub on_disk: Option<u64>,
+    /// High-water mark of an in-flight disk write outside the segment-table lock.
+    /// Always `>= pos` while a write is active; `split_largest` only splits at or
+    /// after `frontier() = pos.max(reserved)` so no split can overlap an in-flight write.
+    #[serde(skip)]
+    pub reserved: u64,
 }
 
 impl Segment {
     pub fn new(start: u64, end: u64) -> Self {
-        Segment { start, pos: start, end, active: false, on_disk: None }
+        Segment { start, pos: start, end, active: false, on_disk: None, reserved: start }
+    }
+    pub fn frontier(&self) -> u64 {
+        self.pos.max(self.reserved)
+    }
+    pub fn split_remaining(&self) -> u64 {
+        self.end.saturating_sub(self.frontier())
     }
     pub fn remaining(&self) -> u64 {
         self.end.saturating_sub(self.pos)
@@ -76,6 +87,7 @@ pub fn as_on_disk(segs: &[Segment]) -> Vec<Segment> {
                 s.pos = d.clamp(s.start, s.pos);
             }
             s.on_disk = None;
+            s.reserved = s.pos;
             s
         })
         .collect()
@@ -106,12 +118,12 @@ pub fn split_largest(segs: &mut Vec<Segment>, min_split: u64) -> Option<usize> {
         .iter()
         .enumerate()
         .filter(|(_, s)| s.active && !s.is_finished())
-        .map(|(i, s)| (i, s.remaining()))
+        .map(|(i, s)| (i, s.split_remaining()))
         .max_by_key(|(_, r)| *r)?;
     if rem < min_split * 2 {
         return None;
     }
-    let mid = segs[idx].pos + rem / 2;
+    let mid = segs[idx].frontier() + rem / 2;
     let old_end = segs[idx].end;
     segs[idx].end = mid;
     let mut new_seg = Segment::new(mid, old_end);
@@ -210,5 +222,25 @@ mod tests {
         segs[3].pos += 25;
         assert_eq!(downloaded(&segs), 75);
         assert!(!all_finished(&segs));
+    }
+
+    #[test]
+    fn split_respects_in_flight_reserved_range() {
+        let mut segs = vec![Segment::new(0, 100)];
+        segs[0].active = true;
+        segs[0].pos = 20;
+        segs[0].reserved = 85;
+        assert_eq!(segs[0].frontier(), 85);
+        assert_eq!(segs[0].split_remaining(), 15);
+        // Too little left beyond reserved (15 < 10 * 2) -> must refuse to split inside [20, 85)
+        assert!(split_largest(&mut segs, 10).is_none());
+
+        segs[0].reserved = 60;
+        // 40 bytes unreserved [60, 100) -> splits at 80 >= reserved(60)
+        let new_idx = split_largest(&mut segs, 10).unwrap();
+        assert_eq!(segs[0].end, 80);
+        assert!(segs[0].end >= segs[0].reserved);
+        assert_eq!(segs[new_idx].start, 80);
+        assert_eq!(segs[new_idx].end, 100);
     }
 }
