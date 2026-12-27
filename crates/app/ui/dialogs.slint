@@ -2006,6 +2006,7 @@ export component SettingsDialog inherits ThemedWindow {
     in-out property <bool> clipboard;
     in-out property <bool> auto-clipboard;
     in-out property <int> double-click;
+    in-out property <int> update-policy;
     in-out property <bool> show-tips;
     in-out property <int> port;
     in-out property <int> skip-key;
@@ -2306,6 +2307,24 @@ export component SettingsDialog inherits ThemedWindow {
                             width: 230px;
                             model: [@tr("Open the file / progress window"), @tr("Show properties")];
                             current-index <=> root.double-click;
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    HRow {
+                        spacing: 8px;
+                        Label {
+                            text: @tr("Application updates");
+                        }
+                        ComboBox {
+                            width: 260px;
+                            model: [
+                                @tr("Manual (only when I check)"),
+                                @tr("Notify when an update is available"),
+                                @tr("Download and install automatically"),
+                            ];
+                            current-index <=> root.update-policy;
                         }
                         Rectangle {
                             horizontal-stretch: 1;
@@ -3954,7 +3973,7 @@ export component AboutDialog inherits ThemedWindow {
             Button {
                 text: @tr("Official download page (GitHub)");
                 clicked => {
-                    root.open-link("https://github.com/AhmedEzo686/ezoo-download/releases/latest");
+                    root.open-link("https://github.com/ahmedgomaa2004/ezoo-download/releases/latest");
                 }
             }
         }

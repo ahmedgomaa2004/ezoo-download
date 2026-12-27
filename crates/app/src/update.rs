@@ -1,11 +1,9 @@
-//! New versions of Ezoo Download from GitHub, always on: right after the
-//! program opens it looks for a newer release; when there is one it is
-//! downloaded, checked (signature of the release + SHA-256) and installed silently, and the program
-//! starts again by itself. While the program stays open it looks again every
-//! few hours (then it waits until no download is running).
-//! Help > Check for updates does the same at once in a window of its own
-//! "checking…", "this is the newest version", or the download of
-//! the new one with its progress, then its setup runs in front of the user.
+//! Application updates governed by `Settings::update_policy` (`Manual`,
+//! `Notify`, or `Auto`). In `Auto`, the app checks shortly after start and
+//! every few hours, downloading, verifying (Ed25519 + SHA-256), and starting
+//! the installer once no download is running. In `Notify`, it only informs
+//! the user when a newer release exists. `Manual` skips background checks;
+//! Help > Check for updates always triggers an explicit interactive check.
 
 use swiftget_engine::sync::LockOk;
 use crate::i18n::{t, tf};
@@ -14,12 +12,45 @@ use crate::{open_window, Ctx, Ui};
 use slint::ComponentHandle;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use swiftget_engine::{selfupdate, Manager, Status};
+use swiftget_engine::{selfupdate, Manager, Status, UpdatePolicy};
 
 /// one check / download at a time (automatic or from the menu)
 static BUSY: AtomicBool = AtomicBool::new(false);
+static NOTIFIED_VERSION: Mutex<Option<String>> = Mutex::new(None);
+
+const POLICY_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopAction {
+    IdleManual,
+    RetryBusy,
+    RunNotify,
+    RunAuto,
+}
+
+fn decide_loop_action(policy: UpdatePolicy, acquired_busy: bool) -> LoopAction {
+    match policy {
+        UpdatePolicy::Manual => LoopAction::IdleManual,
+        UpdatePolicy::Notify if !acquired_busy => LoopAction::RetryBusy,
+        UpdatePolicy::Auto if !acquired_busy => LoopAction::RetryBusy,
+        UpdatePolicy::Notify => LoopAction::RunNotify,
+        UpdatePolicy::Auto => LoopAction::RunAuto,
+    }
+}
+
+fn sleep_for_action(action: LoopAction) -> Duration {
+    match action {
+        LoopAction::IdleManual | LoopAction::RetryBusy => POLICY_POLL_INTERVAL,
+        LoopAction::RunNotify | LoopAction::RunAuto => CHECK_INTERVAL,
+    }
+}
+
+fn still_auto(policy: UpdatePolicy) -> bool {
+    policy == UpdatePolicy::Auto
+}
 
 fn update_dir() -> PathBuf {
     swiftget_engine::default_data_dir().join("update")
@@ -62,20 +93,54 @@ pub fn spawn(ctx: &Ctx) {
     }
     let mgr = ctx.mgr.clone();
     ctx.rt.spawn(async move {
-        // first check as soon as the program is open
+        // wait briefly after startup before checking
         tokio::time::sleep(Duration::from_secs(3)).await;
         let mut first = true;
         loop {
-            if !BUSY.swap(true, Ordering::SeqCst) {
-                let started = round(&mgr, first).await;
-                BUSY.store(false, Ordering::SeqCst);
-                if started {
-                    return;
+            let policy = mgr.settings().update_policy;
+            let acquired = policy != UpdatePolicy::Manual && !BUSY.swap(true, Ordering::SeqCst);
+            let action = decide_loop_action(policy, acquired);
+            match action {
+                LoopAction::IdleManual | LoopAction::RetryBusy => {
+                    first = false;
+                }
+                LoopAction::RunNotify => {
+                    notify_round(&mgr).await;
+                    BUSY.store(false, Ordering::SeqCst);
+                    first = false;
+                }
+                LoopAction::RunAuto => {
+                    let started = round(&mgr, first).await;
+                    BUSY.store(false, Ordering::SeqCst);
+                    if started {
+                        return;
+                    }
+                    first = false;
                 }
             }
-            first = false;
-            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+            tokio::time::sleep(sleep_for_action(action)).await;
         }
+    });
+}
+
+async fn notify_round(mgr: &Arc<Manager>) {
+    let client = mgr.client();
+    let Ok(Some(rel)) = selfupdate::check(&client).await else {
+        return;
+    };
+    {
+        let mut seen = NOTIFIED_VERSION.lock_ok();
+        if seen.as_deref() == Some(rel.version.as_str()) {
+            return;
+        }
+        *seen = Some(rel.version.clone());
+    }
+    let version = rel.version;
+    let _ = slint::invoke_from_event_loop(move || {
+        message(&tf(
+            "Version {} is available. Open Help > Check for updates to install it.",
+            &[&version],
+        ));
     });
 }
 
@@ -104,13 +169,22 @@ async fn round(mgr: &Arc<Manager>, at_start: bool) -> bool {
     let Ok(Some(rel)) = selfupdate::check(&client).await else {
         return false;
     };
+    if !still_auto(mgr.settings().update_policy) {
+        return false;
+    }
     let Ok(setup) = selfupdate::download(&client, &rel, &update_dir()).await else {
         return false;
     };
+    if !still_auto(mgr.settings().update_policy) {
+        return false;
+    }
     // later checks never cut a running download short; at start the
     // downloads simply go on after the update
     if !at_start {
         while downloading(mgr) {
+            if !still_auto(mgr.settings().update_policy) {
+                return false;
+            }
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
     }
@@ -123,9 +197,16 @@ async fn round(mgr: &Arc<Manager>, at_start: bool) -> bool {
         crate::note(&format!("update {} did not install after {tries} tries; waiting for the user", rel.version));
         return false;
     }
-    count_try(&rel.version);
+    if !still_auto(mgr.settings().update_policy) {
+        return false;
+    }
     let version = rel.version.clone();
+    let mgr_ui = mgr.clone();
     let _ = slint::invoke_from_event_loop(move || {
+        if !still_auto(mgr_ui.settings().update_policy) {
+            return;
+        }
+        count_try(&version);
         crate::note(&format!("installing update {version} (try {})", tries + 1));
         // its small progress window shows: the program closing by itself
         // without it looked like a crash
@@ -262,4 +343,31 @@ pub fn check_now(ui: &Ui) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loop_action_and_sleep_handle_policy_and_busy() {
+        assert_eq!(decide_loop_action(UpdatePolicy::Manual, false), LoopAction::IdleManual);
+        assert_eq!(decide_loop_action(UpdatePolicy::Manual, true), LoopAction::IdleManual);
+        assert_eq!(decide_loop_action(UpdatePolicy::Notify, false), LoopAction::RetryBusy);
+        assert_eq!(decide_loop_action(UpdatePolicy::Notify, true), LoopAction::RunNotify);
+        assert_eq!(decide_loop_action(UpdatePolicy::Auto, false), LoopAction::RetryBusy);
+        assert_eq!(decide_loop_action(UpdatePolicy::Auto, true), LoopAction::RunAuto);
+
+        assert_eq!(sleep_for_action(LoopAction::IdleManual), POLICY_POLL_INTERVAL);
+        assert_eq!(sleep_for_action(LoopAction::RetryBusy), POLICY_POLL_INTERVAL);
+        assert_eq!(sleep_for_action(LoopAction::RunNotify), CHECK_INTERVAL);
+        assert_eq!(sleep_for_action(LoopAction::RunAuto), CHECK_INTERVAL);
+    }
+
+    #[test]
+    fn still_auto_only_allows_auto_policy() {
+        assert!(still_auto(UpdatePolicy::Auto));
+        assert!(!still_auto(UpdatePolicy::Notify));
+        assert!(!still_auto(UpdatePolicy::Manual));
+    }
 }
