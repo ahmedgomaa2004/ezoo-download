@@ -102,52 +102,78 @@ pub(crate) fn made_away(
     a.with_position(slint::winit_030::winit::dpi::PhysicalPosition::new(AWAY.0, AWAY.1))
 }
 
-/// Ctrl+C / V / X / A / Z / Y work with every keyboard language: with an
-/// Arabic (Russian…) keyboard Windows says the key is "ؤ", not "c", and the
-/// text boxes only know the Latin letters. The key's place on the keyboard
-/// says which one it is.
-#[cfg(windows)]
-pub(crate) fn latin_shortcuts(w: &slint::Window) {
-    use slint::winit_030::{winit, EventResult, WinitWindowAccessor};
-    use winit::event::{ElementState, WindowEvent};
-    use winit::keyboard::{Key, KeyCode, PhysicalKey};
-    let mut ctrl = false;
-    let mut alt = false;
-    w.on_winit_window_event(move |win, ev| {
-        match ev {
-            WindowEvent::ModifiersChanged(m) => {
-                ctrl = m.state().control_key();
-                alt = m.state().alt_key();
-            }
-            WindowEvent::KeyboardInput { event, .. } if ctrl && !alt => {
-                let foreign = matches!(&event.logical_key, Key::Character(c) if !c.is_ascii());
-                let latin = match event.physical_key {
-                    PhysicalKey::Code(KeyCode::KeyC) => "c",
-                    PhysicalKey::Code(KeyCode::KeyV) => "v",
-                    PhysicalKey::Code(KeyCode::KeyX) => "x",
-                    PhysicalKey::Code(KeyCode::KeyA) => "a",
-                    PhysicalKey::Code(KeyCode::KeyZ) => "z",
-                    PhysicalKey::Code(KeyCode::KeyY) => "y",
-                    _ => "",
-                };
-                if foreign && !latin.is_empty() {
-                    let text: slint::SharedString = latin.into();
-                    let _ = win.dispatch_event_with_result(if event.state == ElementState::Pressed {
-                        slint::platform::WindowEvent::KeyPressed { text }
-                    } else {
-                        slint::platform::WindowEvent::KeyReleased { text }
-                    });
-                    return EventResult::PreventDefault;
-                }
-            }
-            _ => {}
-        }
-        EventResult::Propagate
-    });
+/// The shortcut letter (`"a"`..`"z"`, or `"A"`..`"Z"`) for a physical key
+/// press when Ctrl (without Alt/AltGr) is held and the OS reported either a
+/// non-ASCII keyboard layout character (e.g. Arabic/Russian) or an uppercase
+/// ASCII letter from CapsLock.
+pub(crate) fn ctrl_shortcut_letter(
+    physical_latin: char,
+    logical: Option<&str>,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+) -> Option<&'static str> {
+    const LOWER: [&str; 26] = [
+        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r",
+        "s", "t", "u", "v", "w", "x", "y", "z",
+    ];
+    const UPPER: [&str; 26] = [
+        "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R",
+        "S", "T", "U", "V", "W", "X", "Y", "Z",
+    ];
+    if !ctrl || alt || !physical_latin.is_ascii_lowercase() {
+        return None;
+    }
+    let text = logical.filter(|s| !s.is_empty())?;
+    let idx = (physical_latin as u8 - b'a') as usize;
+    if !shift && text != LOWER[idx] {
+        Some(LOWER[idx])
+    } else if shift && !text.is_ascii() {
+        Some(UPPER[idx])
+    } else {
+        None
+    }
 }
 
-#[cfg(not(windows))]
-pub(crate) fn latin_shortcuts(_w: &slint::Window) {}
+/// Cycle through 16 non-transparent minimal-alpha repaint states so rapid bursts
+/// of invalidation events cannot cancel out back to the previous rendered color.
+pub(crate) fn next_repaint_tick(current: i32) -> i32 {
+    current.wrapping_add(1) & 0x0f
+}
+
+#[cfg(windows)]
+fn keycode_latin(code: slint::winit_030::winit::keyboard::KeyCode) -> Option<char> {
+    use slint::winit_030::winit::keyboard::KeyCode;
+    Some(match code {
+        KeyCode::KeyA => 'a',
+        KeyCode::KeyB => 'b',
+        KeyCode::KeyC => 'c',
+        KeyCode::KeyD => 'd',
+        KeyCode::KeyE => 'e',
+        KeyCode::KeyF => 'f',
+        KeyCode::KeyG => 'g',
+        KeyCode::KeyH => 'h',
+        KeyCode::KeyI => 'i',
+        KeyCode::KeyJ => 'j',
+        KeyCode::KeyK => 'k',
+        KeyCode::KeyL => 'l',
+        KeyCode::KeyM => 'm',
+        KeyCode::KeyN => 'n',
+        KeyCode::KeyO => 'o',
+        KeyCode::KeyP => 'p',
+        KeyCode::KeyQ => 'q',
+        KeyCode::KeyR => 'r',
+        KeyCode::KeyS => 's',
+        KeyCode::KeyT => 't',
+        KeyCode::KeyU => 'u',
+        KeyCode::KeyV => 'v',
+        KeyCode::KeyW => 'w',
+        KeyCode::KeyX => 'x',
+        KeyCode::KeyY => 'y',
+        KeyCode::KeyZ => 'z',
+        _ => return None,
+    })
+}
 
 /// Is the (main, left) mouse button held down right now? Windows itself is
 /// asked, not the messages the program got.
@@ -187,7 +213,6 @@ pub(crate) fn ctrl_shift_held() -> Option<(bool, bool)> {
 /// A hidden window that is shown again waits away from the screen too.
 #[cfg(windows)]
 pub(crate) fn send_away(w: &slint::Window) {
-    latin_shortcuts(w);
     use slint::winit_030::{winit, WinitWindowAccessor};
     w.with_winit_window(|win: &winit::window::Window| {
         if !win.is_maximized() && win.is_visible() != Some(true) {
@@ -491,7 +516,7 @@ where
     for<'a> crate::Theme<'a>: slint::Global<'a, C>,
 {
     let t = c.global::<crate::Theme>();
-    t.set_repaint(t.get_repaint().wrapping_add(1));
+    t.set_repaint(next_repaint_tick(t.get_repaint()));
 }
 
 /// The windows are drawn by the processor, and only the parts that changed
@@ -506,6 +531,7 @@ where
     for<'a> crate::Theme<'a>: slint::Global<'a, C>,
 {
     repaint_all(c);
+    c.window().request_redraw();
     hook_window(c, None);
 }
 
@@ -516,6 +542,7 @@ where
     for<'a> crate::Theme<'a>: slint::Global<'a, C>,
 {
     repaint_all(c);
+    c.window().request_redraw();
     hook_window(c, Some(Box::new(dropped)));
 }
 
@@ -534,10 +561,29 @@ where
     }
 }
 
+#[cfg(windows)]
 thread_local! {
-    // the window (by its address) whose handler also takes dropped files:
-    // it is not replaced by one without them
-    static WITH_DROP: Cell<usize> = const { Cell::new(0) };
+    // Dropped-file handlers keyed by window pointer so calling `keep_drawn` on
+    // a window later (e.g. from `to_front!`) never drops drag-and-drop support.
+    static DROP_HANDLERS: std::cell::RefCell<std::collections::HashMap<usize, std::rc::Rc<dyn Fn(std::path::PathBuf)>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+#[cfg(windows)]
+fn schedule_restore_repaint<C>(weak: &slint::Weak<C>)
+where
+    C: ComponentHandle + 'static,
+    for<'a> crate::Theme<'a>: slint::Global<'a, C>,
+{
+    let weak = weak.clone();
+    slint::Timer::single_shot(std::time::Duration::from_millis(80), move || {
+        if let Some(c) = weak.upgrade() {
+            if c.window().is_visible() {
+                repaint_all(&c);
+                c.window().request_redraw();
+            }
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -547,17 +593,19 @@ where
     for<'a> crate::Theme<'a>: slint::Global<'a, C>,
 {
     use slint::winit_030::{winit, EventResult, WinitWindowAccessor};
-    use winit::event::WindowEvent;
-    // one handler per window (a new one replaces the old): the one that
-    // also takes dropped files stays
+    use winit::event::{ElementState, WindowEvent};
+    use winit::keyboard::{Key, PhysicalKey};
     let key = c.window() as *const slint::Window as usize;
-    if dropped.is_some() {
-        WITH_DROP.with(|w| w.set(key));
-    } else if WITH_DROP.with(|w| w.get()) == key {
-        return;
+    if let Some(f) = dropped {
+        let rc: std::rc::Rc<dyn Fn(std::path::PathBuf)> = std::rc::Rc::from(f);
+        DROP_HANDLERS.with(|m| m.borrow_mut().insert(key, rc));
     }
     let weak = c.as_weak();
     let last = Cell::new(std::time::Instant::now());
+    let was_minimized = Cell::new(false);
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
     c.window().on_winit_window_event(move |w, ev| {
         // Windows' own requests for a picture are seen (a window proc of
         // ours in front of the toolkit's), once the window is there
@@ -570,10 +618,41 @@ where
             }
         };
         match ev {
+            WindowEvent::ModifiersChanged(m) => {
+                ctrl = m.state().control_key();
+                alt = m.state().alt_key();
+                shift = m.state().shift_key();
+            }
+            WindowEvent::KeyboardInput { event, .. } if ctrl && !alt => {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    if let Some(latin) = keycode_latin(code) {
+                        let logical = match &event.logical_key {
+                            Key::Character(s) => Some(s.as_str()),
+                            _ => None,
+                        };
+                        if let Some(mapped) = ctrl_shortcut_letter(latin, logical, ctrl, alt, shift) {
+                            let text: slint::SharedString = mapped.into();
+                            let win_ev = match event.state {
+                                ElementState::Pressed if event.repeat => slint::platform::WindowEvent::KeyPressRepeated { text },
+                                ElementState::Pressed => slint::platform::WindowEvent::KeyPressed { text },
+                                ElementState::Released => slint::platform::WindowEvent::KeyReleased { text },
+                            };
+                            let _ = w.dispatch_event_with_result(win_ev);
+                            return EventResult::PreventDefault;
+                        }
+                    }
+                }
+            }
             WindowEvent::DroppedFile(p) => {
-                if let Some(f) = &dropped {
+                let handler = DROP_HANDLERS.with(|m| m.borrow().get(&key).cloned());
+                if let Some(f) = handler {
                     f(p.clone());
                 }
+            }
+            WindowEvent::Focused(false) => {
+                ctrl = false;
+                alt = false;
+                shift = false;
             }
             // a window comes onto the screen from where it waited (see
             // `place`): Windows kept nothing of what was drawn there, and
@@ -582,17 +661,36 @@ where
             WindowEvent::Moved(_) if last.get().elapsed() > std::time::Duration::from_millis(150) => {
                 last.set(std::time::Instant::now());
                 all(&weak);
-                if let Some(c) = weak.upgrade() {
-                    c.window().request_redraw();
+                w.request_redraw();
+            }
+            WindowEvent::Resized(sz) if sz.width == 0 || sz.height == 0 => {
+                was_minimized.set(true);
+            }
+            WindowEvent::Resized(_) => {
+                last.set(std::time::Instant::now());
+                all(&weak);
+                w.request_redraw();
+                if was_minimized.replace(false) {
+                    schedule_restore_repaint(&weak);
                 }
             }
-            WindowEvent::Resized(_)
-            | WindowEvent::Focused(true)
-            | WindowEvent::Occluded(false)
+            WindowEvent::Occluded(true) => {
+                was_minimized.set(true);
+            }
+            WindowEvent::Occluded(false) => {
+                last.set(std::time::Instant::now());
+                all(&weak);
+                w.request_redraw();
+                if was_minimized.replace(false) {
+                    schedule_restore_repaint(&weak);
+                }
+            }
+            WindowEvent::Focused(true)
             | WindowEvent::ScaleFactorChanged { .. }
             | WindowEvent::ThemeChanged(_) => {
                 last.set(std::time::Instant::now());
                 all(&weak);
+                w.request_redraw();
             }
             // Windows threw away some of what the window showed (another
             // window was over it, it came back from next to the clock, the
@@ -603,6 +701,7 @@ where
             WindowEvent::RedrawRequested if hwnd_of(w).is_some_and(lost::take) => {
                 last.set(std::time::Instant::now());
                 all(&weak);
+                w.request_redraw();
             }
             // now and then anyway, so nothing stays wrong for long
             WindowEvent::RedrawRequested if last.get().elapsed() > std::time::Duration::from_secs(1) => {
@@ -626,7 +725,7 @@ mod lost {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::GetUpdateRect;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_PAINT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_DISPLAYCHANGE, WM_NCDESTROY, WM_PAINT, WM_SHOWWINDOW, WM_SIZE};
 
     thread_local! {
         // windows whose messages we see first
@@ -640,15 +739,20 @@ mod lost {
 
     unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
         let key = hwnd as isize;
-        if msg == WM_PAINT {
-            // SAFETY: our own live window; only asks whether part of it must be painted
-            if unsafe { GetUpdateRect(hwnd, std::ptr::null_mut(), 0) } != 0 {
-                LOST.with(|l| {
-                    if let Ok(mut l) = l.try_borrow_mut() {
-                        l.insert(key);
-                    }
-                });
-            }
+        let mark_lost = match msg {
+            WM_PAINT => unsafe { GetUpdateRect(hwnd, std::ptr::null_mut(), 0) != 0 },
+            // SIZE_RESTORED (0) / SIZE_MAXIMIZED (2) after minimize, plus show/DPI display change.
+            WM_SIZE => wp == 0 || wp == 2,
+            WM_SHOWWINDOW => wp != 0,
+            WM_DISPLAYCHANGE => true,
+            _ => false,
+        };
+        if mark_lost {
+            LOST.with(|l| {
+                if let Ok(mut l) = l.try_borrow_mut() {
+                    l.insert(key);
+                }
+            });
         } else if msg == WM_NCDESTROY {
             // SAFETY: the procedure we set on this window, taken off as it goes away
             unsafe { RemoveWindowSubclass(hwnd, Some(proc_), ID) };
@@ -687,7 +791,6 @@ where
     for<'a> crate::Theme<'a>: slint::Global<'a, C>,
 {
     let _ = c;
-    let _ = &WITH_DROP;
 }
 
 /// A file / folder picker that belongs to `w`: it stays on top of it and
@@ -763,7 +866,7 @@ pub(crate) fn file_box() -> rfd::FileDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::centered;
+    use super::{centered, ctrl_shortcut_letter, next_repaint_tick};
 
     #[test]
     fn windows_open_in_the_middle() {
@@ -772,5 +875,45 @@ mod tests {
         assert_eq!(centered((1920, 0), (1280, 1024), (640, 480)), (2240, 272));
         // bigger than the screen: its top left corner stays on the screen
         assert_eq!(centered((0, 0), (1366, 768), (1600, 900)), (0, 0));
+    }
+
+    #[test]
+    fn ctrl_shortcut_remaps_arabic_russian_and_capslock_but_preserves_normal_and_altgr() {
+        // Arabic keyboard layout with Ctrl
+        assert_eq!(ctrl_shortcut_letter('c', Some("ؤ"), true, false, false), Some("c"));
+        assert_eq!(ctrl_shortcut_letter('v', Some("ر"), true, false, false), Some("v"));
+        assert_eq!(ctrl_shortcut_letter('a', Some("ش"), true, false, false), Some("a"));
+        assert_eq!(ctrl_shortcut_letter('x', Some("ء"), true, false, false), Some("x"));
+        assert_eq!(ctrl_shortcut_letter('z', Some("ئ"), true, false, false), Some("z"));
+        // Russian layout
+        assert_eq!(ctrl_shortcut_letter('c', Some("с"), true, false, false), Some("c"));
+        // English with CapsLock enabled (OS sends uppercase "C"/"V" without Shift)
+        assert_eq!(ctrl_shortcut_letter('c', Some("C"), true, false, false), Some("c"));
+        assert_eq!(ctrl_shortcut_letter('v', Some("V"), true, false, false), Some("v"));
+        // Arabic + Shift + Ctrl
+        assert_eq!(ctrl_shortcut_letter('z', Some("ئ"), true, false, true), Some("Z"));
+        // Normal English lowercase passes through untouched
+        assert_eq!(ctrl_shortcut_letter('c', Some("c"), true, false, false), None);
+        // Ctrl+Shift+C on English passes through untouched
+        assert_eq!(ctrl_shortcut_letter('c', Some("C"), true, false, true), None);
+        // AltGr (Ctrl+Alt) must never be intercepted
+        assert_eq!(ctrl_shortcut_letter('c', Some("ؤ"), true, true, false), None);
+        assert_eq!(ctrl_shortcut_letter('q', Some("@"), true, true, false), None);
+        // Without Ctrl pressed
+        assert_eq!(ctrl_shortcut_letter('c', Some("ؤ"), false, false, false), None);
+    }
+
+    #[test]
+    fn repaint_tick_cycles_through_16_non_canceling_states() {
+        let mut tick = 0;
+        let mut seen = Vec::new();
+        for _ in 0..16 {
+            tick = next_repaint_tick(tick);
+            seen.push(tick);
+        }
+        assert_eq!(seen, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0]);
+        // Two or four rapid events before a frame renders never cancel out
+        assert_ne!(next_repaint_tick(next_repaint_tick(3)), 3);
+        assert_ne!(next_repaint_tick(next_repaint_tick(next_repaint_tick(next_repaint_tick(3)))), 3);
     }
 }
