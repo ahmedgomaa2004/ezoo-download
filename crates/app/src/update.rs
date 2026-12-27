@@ -1,11 +1,9 @@
-//! New versions of Ezoo Download from GitHub, always on: right after the
-//! program opens it looks for a newer release; when there is one it is
-//! downloaded, checked (signature of the release + SHA-256) and installed silently, and the program
-//! starts again by itself. While the program stays open it looks again every
-//! few hours (then it waits until no download is running).
-//! Help > Check for updates does the same at once in a window of its own
-//! "checking…", "this is the newest version", or the download of
-//! the new one with its progress, then its setup runs in front of the user.
+//! Application updates governed by `Settings::update_policy` (`Manual`,
+//! `Notify`, or `Auto`). In `Auto`, the app checks shortly after start and
+//! every few hours, downloading, verifying (Ed25519 + SHA-256), and starting
+//! the installer once no download is running. In `Notify`, it only informs
+//! the user when a newer release exists. `Manual` skips background checks;
+//! Help > Check for updates always triggers an explicit interactive check.
 
 use swiftget_engine::sync::LockOk;
 use crate::i18n::{t, tf};
@@ -14,12 +12,13 @@ use crate::{open_window, Ctx, Ui};
 use slint::ComponentHandle;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use swiftget_engine::{selfupdate, Manager, Status};
+use swiftget_engine::{selfupdate, Manager, Status, UpdatePolicy};
 
 /// one check / download at a time (automatic or from the menu)
 static BUSY: AtomicBool = AtomicBool::new(false);
+static NOTIFIED_VERSION: Mutex<Option<String>> = Mutex::new(None);
 
 fn update_dir() -> PathBuf {
     swiftget_engine::default_data_dir().join("update")
@@ -62,12 +61,26 @@ pub fn spawn(ctx: &Ctx) {
     }
     let mgr = ctx.mgr.clone();
     ctx.rt.spawn(async move {
-        // first check as soon as the program is open
+        // wait briefly after startup before checking
         tokio::time::sleep(Duration::from_secs(3)).await;
         let mut first = true;
         loop {
+            let policy = mgr.settings().update_policy;
+            if policy == UpdatePolicy::Manual {
+                first = false;
+                // Re-check periodically in case the user switches policy in Options.
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                continue;
+            }
             if !BUSY.swap(true, Ordering::SeqCst) {
-                let started = round(&mgr, first).await;
+                let started = match policy {
+                    UpdatePolicy::Notify => {
+                        notify_round(&mgr).await;
+                        false
+                    }
+                    UpdatePolicy::Auto => round(&mgr, first).await,
+                    UpdatePolicy::Manual => false,
+                };
                 BUSY.store(false, Ordering::SeqCst);
                 if started {
                     return;
@@ -76,6 +89,27 @@ pub fn spawn(ctx: &Ctx) {
             first = false;
             tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
         }
+    });
+}
+
+async fn notify_round(mgr: &Arc<Manager>) {
+    let client = mgr.client();
+    let Ok(Some(rel)) = selfupdate::check(&client).await else {
+        return;
+    };
+    {
+        let mut seen = NOTIFIED_VERSION.lock_ok();
+        if seen.as_deref() == Some(rel.version.as_str()) {
+            return;
+        }
+        *seen = Some(rel.version.clone());
+    }
+    let version = rel.version;
+    let _ = slint::invoke_from_event_loop(move || {
+        message(&tf(
+            "Version {} is available. Open Help > Check for updates to install it.",
+            &[&version],
+        ));
     });
 }
 

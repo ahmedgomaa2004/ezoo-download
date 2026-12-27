@@ -1042,10 +1042,23 @@ mod refused_tests {
     #[tokio::test]
     async fn a_link_for_the_ipv4_address_is_asked_over_ipv4() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let Ok(listener) = tokio::net::TcpListener::bind("[::]:0").await else { return };
+        // Use a dual-stack IPv6 socket so both ::1 (IPv6) and 127.0.0.1 (IPv4-mapped)
+        // reach the same listener on Windows where [::]:0 defaults to IPV6_V6ONLY.
+        let Ok(sock) = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None) else { return };
+        if sock.set_only_v6(false).is_err()
+            || sock.set_nonblocking(true).is_err()
+            || sock.bind(&std::net::SocketAddr::from(([0u16; 8], 0)).into()).is_err()
+            || sock.listen(128).is_err()
+        {
+            return;
+        }
+        let std_listener: std::net::TcpListener = sock.into();
+        let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else { return };
         let port = listener.local_addr().unwrap().port();
-        // no IPv6 here, or "localhost" is IPv4 only: nothing to see
-        if tokio::net::TcpStream::connect(("::1", port)).await.is_err() {
+        // Skip if either loopback address is unavailable on this host.
+        if tokio::net::TcpStream::connect(("::1", port)).await.is_err()
+            || tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err()
+        {
             return;
         }
         tokio::spawn(async move {
@@ -1070,6 +1083,7 @@ mod refused_tests {
         // over IPv6 the server refuses; the program asks again over IPv4...
         // ([::1] has no IPv4 address: it is refused, as it should be)
         assert!(probe_patient(&client, &url, &RequestHeaders::default(), "UA", &[]).await.is_err());
+        V4_HOSTS.lock_ok().remove("localhost");
         let url = format!("http://localhost:{port}/v.mp4");
         let p = probe_patient(&client, &url, &RequestHeaders::default(), "UA", &[]).await.unwrap();
         assert_eq!(p.total_size, Some(10));

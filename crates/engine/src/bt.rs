@@ -33,6 +33,17 @@ use std::time::{Duration, Instant};
 
 type Handle = Arc<ManagedTorrent>;
 
+/// Split a torrent relative path on `/` and `\` and sanitize each segment so
+/// Windows drive-colon prefixes inside filenames (e.g. `a:b?.bin`) are not
+/// split into separate path components.
+fn safe_rel_parts(rel: &Path) -> Vec<String> {
+    rel.to_string_lossy()
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .map(safe_part)
+        .collect()
+}
+
 /// Where each file of a torrent goes, under the folder it is saved in: a
 /// torrent of many files in a folder of its own name, every part of every
 /// name made safe ("CON", "a:b", "x." can't be kept by Windows as they are).
@@ -51,8 +62,8 @@ pub fn disk_paths(metadata: &TorrentMetadata) -> Vec<Option<PathBuf>> {
             if many {
                 p.push(&top);
             }
-            for part in f.relative_filename.iter() {
-                p.push(safe_part(&part.to_string_lossy()));
+            for part in safe_rel_parts(&f.relative_filename) {
+                p.push(part);
             }
             Some(p)
         })
@@ -770,5 +781,14 @@ mod tests {
         // the same id written in base32
         let b32 = "magnet:?xt=urn:btih:aerukz4jvpg66ajdivtytk6n54asgrlh&dn=x";
         assert_eq!(hash_of(b32).as_deref(), Some("0123456789abcdef0123456789abcdef01234567"));
+    }
+
+    #[test]
+    fn safe_rel_parts_keeps_colon_filenames_in_single_segment() {
+        assert_eq!(safe_rel_parts(Path::new("a:b?.bin")), vec![safe_part("a:b?.bin")]);
+        assert_eq!(
+            safe_rel_parts(Path::new("dir/CON/a:b?.bin")),
+            vec!["dir".to_string(), safe_part("CON"), safe_part("a:b?.bin")]
+        );
     }
 }

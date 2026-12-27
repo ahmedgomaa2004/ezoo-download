@@ -14,7 +14,18 @@ on:
     paths-ignore:
       - "README.md"
       - "docs/**"
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - "README.md"
+      - "docs/**"
   workflow_dispatch:
+    inputs:
+      build_legacy:
+        description: "Also build the Windows 7 / 8 / 8.1 legacy installer"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -82,6 +93,7 @@ jobs:
   # The 32-bit ffmpeg for Windows 7 / 8 / 8.1 (the legacy build): the same
   # sources and script, LEGACY=1
   ffmpeg-legacy:
+    if: (github.event_name == 'workflow_dispatch' && inputs.build_legacy == true) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release]'))
     runs-on: ubuntu-24.04
     env:
       FFMPEG_TAG: n8.0.3
@@ -120,6 +132,7 @@ jobs:
   # Ezoo Download for Windows 7 / 8 / 8.1: one 32-bit program from the same
   # code (tools/legacy/build.sh). The setup is made by the windows job.
   legacy:
+    if: (github.event_name == 'workflow_dispatch' && inputs.build_legacy == true) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release]'))
     needs: ffmpeg-legacy
     runs-on: ubuntu-24.04
     steps:
@@ -148,6 +161,7 @@ jobs:
 
   windows:
     needs: [ffmpeg, legacy]
+    if: always() && needs.ffmpeg.result == 'success' && (needs.legacy.result == 'success' || needs.legacy.result == 'skipped')
     runs-on: windows-latest
     steps:
       # actions pinned to exact commits (a moved tag can't change the build)
@@ -165,6 +179,7 @@ jobs:
           name: ffmpeg-test
           path: ffmpeg-test
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.legacy.result == 'success'
         with:
           name: legacy-stage
           path: build-cache/legacy-stage
@@ -206,9 +221,8 @@ jobs:
           if ($code -ne 0) {
             Select-String -CaseSensitive -Path tests.txt -Pattern "^error(\[|:)|panicked at|^test .* FAILED$|^---- " |
               Select-Object -First 40 | ForEach-Object { Write-Host "::error::$($_.Line.Trim())" }
-            Write-Host "::warning::engine tests failed (exit $code)"
+            throw "engine tests failed (exit $code)"
           }
-          exit 0
       - name: Check dependencies for known vulnerabilities
         shell: pwsh
         run: |
@@ -233,7 +247,7 @@ jobs:
           # Ed25519 key that signs version.json; the program installs only
           # updates signed with it (selfupdate.rs has the public half)
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-          IS_RELEASE: ${{ github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release]') }}
+          IS_RELEASE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release]') }}
         run: |
           $version = ([regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
           if ("${{ github.ref_type }}" -eq "tag") {
@@ -309,22 +323,25 @@ jobs:
           $json = "{`n  ""version"": ""$version"",`n  ""url"": ""https://github.com/${{ github.repository }}/releases/download/v$version/EzooDownload-Setup.exe"",`n  ""sha256"": ""$hash"",`n  ""sig"": ""$sig""`n}`n"
           [IO.File]::WriteAllText("$PWD/dist/version.json", $json)
           Get-Content dist/version.json
-          # Windows 7 / 8 / 8.1: the same setup made from the legacy job's files
-          # (the same Firefox add-on), with its own signed version-legacy.json
+          # Windows 7 / 8 / 8.1: packaged only when the legacy job ran (manual or [release])
+          $zipFiles = @("dist/EzooDownload-Setup.exe", "dist/version.json")
           $lp = "build-cache/legacy-stage"
-          if (Test-Path "$p/ezoo-download-firefox.xpi") { Copy-Item "$p/ezoo-download-firefox.xpi" "$lp/" }
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DMyAppVersion=$version" "/DLegacy" "/DStage=..\$lp" installer\ezoo.iss
-          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed (legacy)" }
-          $lhash = (Get-FileHash dist/EzooDownload-Setup-Windows-7-8-8.1.exe -Algorithm SHA256).Hash.ToLower()
-          $lsig = ""
-          if ($env:UPDATE_SIGNING_KEY) {
-            $lsig = (cargo run --quiet --release -p swiftget-engine --example sign_update -- $version $lhash).Trim()
-            if ($LASTEXITCODE -ne 0 -or $lsig.Length -ne 128) { throw "could not sign the legacy release" }
+          if (Test-Path $lp) {
+            if (Test-Path "$p/ezoo-download-firefox.xpi") { Copy-Item "$p/ezoo-download-firefox.xpi" "$lp/" }
+            & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DMyAppVersion=$version" "/DLegacy" "/DStage=..\$lp" installer\ezoo.iss
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed (legacy)" }
+            $lhash = (Get-FileHash dist/EzooDownload-Setup-Windows-7-8-8.1.exe -Algorithm SHA256).Hash.ToLower()
+            $lsig = ""
+            if ($env:UPDATE_SIGNING_KEY) {
+              $lsig = (cargo run --quiet --release -p swiftget-engine --example sign_update -- $version $lhash).Trim()
+              if ($LASTEXITCODE -ne 0 -or $lsig.Length -ne 128) { throw "could not sign the legacy release" }
+            }
+            $ljson = "{`n  ""version"": ""$version"",`n  ""url"": ""https://github.com/${{ github.repository }}/releases/download/v$version/EzooDownload-Setup-Windows-7-8-8.1.exe"",`n  ""sha256"": ""$lhash"",`n  ""sig"": ""$lsig""`n}`n"
+            [IO.File]::WriteAllText("$PWD/dist/version-legacy.json", $ljson)
+            Copy-Item "$lp/tools/ffmpeg.exe" dist/ffmpeg-x86.exe
+            $zipFiles += "dist/EzooDownload-Setup-Windows-7-8-8.1.exe", "dist/version-legacy.json"
           }
-          $ljson = "{`n  ""version"": ""$version"",`n  ""url"": ""https://github.com/${{ github.repository }}/releases/download/v$version/EzooDownload-Setup-Windows-7-8-8.1.exe"",`n  ""sha256"": ""$lhash"",`n  ""sig"": ""$lsig""`n}`n"
-          [IO.File]::WriteAllText("$PWD/dist/version-legacy.json", $ljson)
-          Copy-Item "$lp/tools/ffmpeg.exe" dist/ffmpeg-x86.exe
-          Compress-Archive -Path dist/EzooDownload-Setup.exe, dist/version.json, dist/EzooDownload-Setup-Windows-7-8-8.1.exe, dist/version-legacy.json -DestinationPath EzooDownload-windows.zip -Force
+          Compress-Archive -Path $zipFiles -DestinationPath EzooDownload-windows.zip -Force
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: EzooDownload-windows
@@ -332,7 +349,7 @@ jobs:
       # a release is published only when the commit message says [release]
       # (tag v<version> is created here); the same version again is skipped
       - name: Publish release
-        if: github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release]')
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release]')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

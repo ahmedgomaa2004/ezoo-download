@@ -42,6 +42,36 @@ impl AfterDone {
     }
 }
 
+/// How application updates are handled (ADR-0001).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum UpdatePolicy {
+    /// Never check in the background; only check via Help > Check for updates.
+    #[default]
+    Manual,
+    /// Check in the background and notify the user without auto-installing.
+    Notify,
+    /// Check, download, verify, and install automatically.
+    Auto,
+}
+
+impl UpdatePolicy {
+    pub fn from_index(i: i32) -> Self {
+        match i {
+            1 => UpdatePolicy::Notify,
+            2 => UpdatePolicy::Auto,
+            _ => UpdatePolicy::Manual,
+        }
+    }
+
+    pub fn index(self) -> i32 {
+        match self {
+            UpdatePolicy::Manual => 0,
+            UpdatePolicy::Notify => 1,
+            UpdatePolicy::Auto => 2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Schedule {
@@ -439,6 +469,9 @@ pub struct Settings {
     /// the port the add-in really talks to (chosen at random on this
     /// computer; `browser_port` only answers "are you there" and pairing)
     pub api_port: u16,
+    /// background update behavior (`Manual` by default in private builds)
+    #[serde(default)]
+    pub update_policy: UpdatePolicy,
 }
 
 impl Default for Settings {
@@ -545,6 +578,7 @@ impl Default for Settings {
             support_asked_at: 0,
             api_token: String::new(),
             api_port: 0,
+            update_policy: UpdatePolicy::Manual,
         }
     }
 }
@@ -896,5 +930,25 @@ mod schedule_tests {
         assert_eq!(s.next_start(now).unwrap().format("%H:%M").to_string(), "23:00");
         s.start_enabled = false;
         assert!(s.next_start(now).is_none());
+    }
+}
+
+#[cfg(test)]
+mod update_policy_tests {
+    use super::*;
+
+    #[test]
+    fn update_policy_defaults_to_manual_and_round_trips() {
+        assert_eq!(UpdatePolicy::default(), UpdatePolicy::Manual);
+        assert_eq!(Settings::default().update_policy, UpdatePolicy::Manual);
+        for i in 0..=2 {
+            let policy = UpdatePolicy::from_index(i);
+            assert_eq!(policy.index(), i);
+        }
+        assert_eq!(UpdatePolicy::from_index(-1), UpdatePolicy::Manual);
+        assert_eq!(UpdatePolicy::from_index(99), UpdatePolicy::Manual);
+
+        let parsed: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed.update_policy, UpdatePolicy::Manual);
     }
 }

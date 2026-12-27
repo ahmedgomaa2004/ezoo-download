@@ -20,7 +20,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-pub const REPO: &str = "AhmedEzo686/ezoo-download";
+pub const REPO: &str = "ahmedgomaa2004/ezoo-download";
 pub const SETUP_NAME: &str = "EzooDownload-Setup.exe";
 /// The Windows 7 / 8 / 8.1 build has its own installer and its own
 /// `version-legacy.json` in every release: it never installs the build for
