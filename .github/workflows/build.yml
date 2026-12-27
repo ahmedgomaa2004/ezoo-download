@@ -28,7 +28,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # Ezoo Download's own small ffmpeg (tools/ffmpeg/build.sh): built from the
@@ -163,6 +163,8 @@ jobs:
     needs: [ffmpeg, legacy]
     if: always() && needs.ffmpeg.result == 'success' && (needs.legacy.result == 'success' || needs.legacy.result == 'skipped')
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.package.outputs.version }}
     steps:
       # actions pinned to exact commits (a moved tag can't change the build)
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -208,9 +210,13 @@ jobs:
         with:
           node-version: 22
       - name: Run extension tests
+        shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           node extension/test/yt-core.test.js
+          if ($LASTEXITCODE -ne 0) { throw "yt-core.test.js failed (exit $LASTEXITCODE)" }
           node extension/test/background.sim.js
+          if ($LASTEXITCODE -ne 0) { throw "background.sim.js failed (exit $LASTEXITCODE)" }
       - name: Run engine tests
         shell: pwsh
         run: |
@@ -238,15 +244,18 @@ jobs:
           cargo build --release
           if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
       - name: Package
+        id: package
         shell: pwsh
         env:
           # Mozilla add-on keys (addons.mozilla.org > Developer Hub > API keys);
-          # with them the Firefox add-on is signed and stays in Firefox for good
-          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
-          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+          # with them the Firefox add-on is signed and stays in Firefox for good.
+          # Kept empty on pull_request / non-release runs so secrets are never exposed.
+          AMO_JWT_ISSUER: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release]')) && secrets.AMO_JWT_ISSUER || '' }}
+          AMO_JWT_SECRET: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release]')) && secrets.AMO_JWT_SECRET || '' }}
           # Ed25519 key that signs version.json; the program installs only
           # updates signed with it (selfupdate.rs has the public half)
-          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          UPDATE_SIGNING_KEY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release]')) && secrets.UPDATE_SIGNING_KEY || '' }}
+          YT_DLP_GH_TOKEN: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release]')) && github.token || '' }}
           IS_RELEASE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release]') }}
         run: |
           $version = ([regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
@@ -255,6 +264,7 @@ jobs:
             if ($tag -ne $version) { throw "Tag v$tag does not match version $version in Cargo.toml" }
           }
           "VERSION=$version" | Out-File -Append $env:GITHUB_ENV
+          "version=$version" | Out-File -Append $env:GITHUB_OUTPUT
           # everything for the setup is gathered here; the result is the setup only
           $p = "build-cache/stage"
           New-Item -ItemType Directory -Force "$p/tools", "dist" | Out-Null
@@ -298,7 +308,9 @@ jobs:
           # our own small ffmpeg (job "ffmpeg") and its licences
           Copy-Item ffmpeg-out/* "$p/tools/"
           # yt-dlp of one release, checked against that release's SHA2-256SUMS
-          $yt = Invoke-RestMethod "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest" -Headers @{ "User-Agent" = "EzooDownload-ci"; "Authorization" = "Bearer ${{ github.token }}" }
+          $ytHeaders = @{ "User-Agent" = "EzooDownload-ci" }
+          if ($env:YT_DLP_GH_TOKEN) { $ytHeaders["Authorization"] = "Bearer $env:YT_DLP_GH_TOKEN" }
+          $yt = Invoke-RestMethod "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest" -Headers $ytHeaders
           $ytExe = $yt.assets | Where-Object { $_.name -eq "yt-dlp.exe" } | Select-Object -First 1
           $ytSums = $yt.assets | Where-Object { $_.name -eq "SHA2-256SUMS" } | Select-Object -First 1
           if (-not $ytExe -or -not $ytSums) { throw "the yt-dlp release has no yt-dlp.exe / SHA2-256SUMS" }
@@ -346,15 +358,40 @@ jobs:
         with:
           name: EzooDownload-windows
           path: EzooDownload-windows.zip
-      # a release is published only when the commit message says [release]
-      # (tag v<version> is created here); the same version again is skipped
-      - name: Publish release
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release]')
+        with:
+          name: release-dist
+          path: dist
+          retention-days: 1
+
+  # a release is published only when the commit message says [release]
+  # (tag v<version> is created here); isolated job with contents: write
+  # so pull_request runs never hold a write token
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release]')
+    needs: [windows, ffmpeg]
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-dist
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ffmpeg
+          path: ffmpeg-out
+      - name: Publish release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.windows.outputs.version }}
+          REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
-          gh release view "v$env:VERSION" --repo "${{ github.repository }}" *> $null
+          gh release view "v$env:VERSION" --repo "$env:REPO" *> $null
           if ($LASTEXITCODE -eq 0) { Write-Host "v$env:VERSION is already released"; exit 0 }
           Copy-Item ffmpeg-out/ffmpeg.exe dist/ffmpeg.exe
           $files = @("dist/EzooDownload-Setup.exe", "dist/version.json", "dist/ffmpeg.exe", "dist/EzooDownload-Setup-Windows-7-8-8.1.exe", "dist/version-legacy.json", "dist/ffmpeg-x86.exe")
@@ -364,6 +401,6 @@ jobs:
           $sums = foreach ($f in $files) { "{0}  {1}" -f (Get-FileHash $f -Algorithm SHA256).Hash.ToLower(), (Split-Path $f -Leaf) }
           [IO.File]::WriteAllText("$PWD/dist/SHA256SUMS.txt", (($sums -join "`n") + "`n"))
           $files += "dist/SHA256SUMS.txt"
-          gh release create "v$env:VERSION" @files --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "Ezoo Download $env:VERSION" --notes "Ezoo Download $env:VERSION" --latest
+          gh release create "v$env:VERSION" @files --repo "$env:REPO" --target "$env:TARGET_SHA" --title "Ezoo Download $env:VERSION" --notes "Ezoo Download $env:VERSION" --latest
           if ($LASTEXITCODE -ne 0) { throw "could not create the release" }
           # older releases stay as they are (a way back, and their links keep working)

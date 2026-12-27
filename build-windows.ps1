@@ -59,6 +59,7 @@ cargo --version
 $version = ([regex]::Match((Get-Content (Join-Path $PSScriptRoot "Cargo.toml") -Raw), '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
 if (-not $version) { $version = "1.0.0" }
 Write-Host "Version $version"
+$repo = "ahmedgomaa2004/ezoo-download"
 
 # ---------------------------------------------------------------- 3. build
 # a running copy would lock the files we replace
@@ -70,11 +71,12 @@ if (-not $env:EZOO_FFMPEG_SHA256) {
     $relFfmpeg = Join-Path $PSScriptRoot "build-cache\release-ffmpeg.exe"
     New-Item -ItemType Directory -Force (Split-Path $relFfmpeg) | Out-Null
     try {
-        Invoke-WebRequest "https://github.com/AhmedEzo686/ezoo-download/releases/latest/download/ffmpeg.exe" -OutFile $relFfmpeg
+        Invoke-WebRequest "https://github.com/$repo/releases/latest/download/ffmpeg.exe" -OutFile $relFfmpeg
         $env:EZOO_FFMPEG_SHA256 = (Get-FileHash $relFfmpeg -Algorithm SHA256).Hash.ToLower()
         Write-Host "ffmpeg of the release: $env:EZOO_FFMPEG_SHA256"
     } catch {
-        Write-Warning "Could not reach the release's ffmpeg: this build will not get ffmpeg by itself."
+        Remove-Item $relFfmpeg -Force -ErrorAction SilentlyContinue
+        Write-Warning "Could not reach ffmpeg release in $repo (repository may be private or have no release yet): this build will not fetch ffmpeg by itself."
     }
 }
 Step "Building EzooDownload.exe (first time: 5-15 minutes)"
@@ -193,10 +195,11 @@ if ((Test-Path $signedXpi) -and ((Get-XpiVersion $signedXpi) -eq $extVersion)) {
     Copy-Item $signedXpi $xpiOut -Force
 } else {
     try {
-        Invoke-WebRequest "https://github.com/AhmedEzo686/ezoo-download/releases/latest/download/ezoo-download-firefox.xpi" -OutFile $xpiOut
+        Invoke-WebRequest "https://github.com/$repo/releases/latest/download/ezoo-download-firefox.xpi" -OutFile $xpiOut
         if ((Get-XpiVersion $xpiOut) -ne $extVersion) { Remove-Item $xpiOut -Force }
     } catch {
         Remove-Item $xpiOut -Force -ErrorAction SilentlyContinue
+        Write-Warning "Could not fetch signed Firefox add-on from $repo (repository may be private or have no release yet)."
     }
 }
 if (-not (Test-Path $xpiOut)) {
@@ -270,7 +273,7 @@ if ($iscc) {
         # version.json: the program reads it from the latest GitHub release
         # to update itself (version + SHA-256 of the installer)
         $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
-        $json = "{`n  ""version"": ""$version"",`n  ""url"": ""https://github.com/AhmedEzo686/ezoo-download/releases/download/v$version/EzooDownload-Setup.exe"",`n  ""sha256"": ""$hash""`n}`n"
+        $json = "{`n  ""version"": ""$version"",`n  ""url"": ""https://github.com/$repo/releases/download/v$version/EzooDownload-Setup.exe"",`n  ""sha256"": ""$hash""`n}`n"
         [IO.File]::WriteAllText((Join-Path $dist "version.json"), $json)
     } else {
         Fail "Could not create the setup. Tip: move this folder out of Desktop/OneDrive (e.g. to C:\Ezoo) and run BUILD.bat again."
