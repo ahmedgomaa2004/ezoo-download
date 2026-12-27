@@ -16,10 +16,19 @@ if (typeof importScripts === "function") importScripts("yt-core.js");
 // enabled: the on / off switch of the add-in's window (off = the browser
 // keeps its downloads and no buttons are shown on videos)
 const DEFAULTS = { port: 9614, intercept: true, minSizeKB: 0, enabled: true };
+// In-memory mirror of enabled/intercept so onDeterminingFilename can return
+// synchronously when capture is off; seeded at startup and kept in sync via
+// chrome.storage.onChanged and getOpts().
+let cachedEnabled = true;
+let cachedIntercept = true;
 
 async function getOpts() {
-  return Object.assign({}, DEFAULTS, await chrome.storage.local.get(DEFAULTS));
+  const o = Object.assign({}, DEFAULTS, await chrome.storage.local.get(DEFAULTS));
+  cachedEnabled = o.enabled !== false;
+  cachedIntercept = o.intercept !== false;
+  return o;
 }
+getOpts().catch(() => {});
 
 function apiUrl(port, path) {
   return `http://127.0.0.1:${port}${path}`;
@@ -752,12 +761,13 @@ async function sendToApp({ url, audioUrl, referrer, fileName, headers, sourcePag
 
 // ---------------------------------------------------------------- app options
 
+const CONFIG_TTL_MS = 60000;
 let appConfig = null;
 let configAt = 0;
 
 /** Options > File Types / General of the app (cached for a minute). */
 async function getConfig() {
-  if (appConfig && Date.now() - configAt < 60000) return appConfig;
+  if (appConfig && Date.now() - configAt < CONFIG_TTL_MS) return appConfig;
   const { port } = await getOpts();
   try {
     const r = await fetchWithTimeout(apiUrl(port, "/config"), { headers: { "X-SwiftGet": "1" } }, 1000);
@@ -936,7 +946,9 @@ async function decide(item) {
   // a form with a file in it can't be sent again
   const form = formFor(item.url);
   if (form === null) return no("form");
-  if (appConfig && !wanted(appConfig, url, baseName(item.filename), item.mime, currentKeys())) return no("rules");
+  if (appConfig && Date.now() - configAt < CONFIG_TTL_MS && !wanted(appConfig, url, baseName(item.filename), item.mime, currentKeys())) {
+    return no("rules");
+  }
   if (!(await appAlive({ startApp: true }))) return no("not-running"); // app not running: let the browser handle it
   const cfg = await getConfig();
   if (!wanted(cfg, url, baseName(item.filename), item.mime, currentKeys())) return no("rules");
@@ -1104,10 +1116,10 @@ async function justTaken(url) {
 const DECIDE_EARLY = !!(chrome.downloads.onDeterminingFilename && chrome.downloads.onDeterminingFilename.addListener);
 if (DECIDE_EARLY) {
   chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
-    // Never participate in filename determination for downloads we do not take
-    // over (especially downloads started by other extensions, #100): returning
+    // Never participate in filename determination when capture is disabled or for
+    // downloads we do not take over (especially other extensions, #100): returning
     // synchronously without calling suggest() prevents Chrome's filename conflict.
-    if (!item || !isNewDownload(item)) return;
+    if (!cachedEnabled || !cachedIntercept || !item || !isNewDownload(item)) return;
     const earlyUrl = item.finalUrl || item.url;
     if (!earlyUrl || !/^https?:/i.test(earlyUrl)) return;
     let answered = false;
@@ -1121,8 +1133,10 @@ if (DECIDE_EARLY) {
         }
       }
     };
-    // never leave the browser waiting long (the download goes on with it,
-    // and is still taken over if the app takes it afterwards)
+    // Deliberate 15 s cap (shorter than worst-case ~35-40 s cold start across
+    // Native Host open_program 25 s + viaHelper 30 s + follow-up calls) so Chrome
+    // never stalls indefinitely if launch hangs; if exceeded, Chrome proceeds and a
+    // late takeover cancels/cleans up via dropBrowserCopy().
     const guard = setTimeout(keep, 15000);
     decide(item)
       .then(async (d) => {
@@ -1187,6 +1201,9 @@ function nameInDisposition(cd) {
   if (!plain) return "";
   return (plain[2] !== undefined ? plain[2].replace(/\\(.)/g, "$1") : plain[1]).trim();
 }
+// Note: Firefox's webRequest.onHeadersReceived blocking path has no short guard
+// and intentionally waits for decide() (up to the full ~35 s cold-start attempt)
+// before returning {} if the app does not take over.
 async function fileAnswer(d) {
   if (d.method !== "GET" && d.method !== "POST") return {};
   const code = d.statusCode || 0;
@@ -1634,9 +1651,12 @@ async function sendPlaylist(url) {
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
 }
 
-// The on / off switch: every tab shows it at once.
+// The on / off switch and interception setting: cached in memory and reflected across tabs.
 chrome.storage.onChanged.addListener((ch, area) => {
-  if (area !== "local" || !ch.enabled) return;
+  if (area !== "local") return;
+  if (ch.enabled) cachedEnabled = ch.enabled.newValue !== false;
+  if (ch.intercept) cachedIntercept = ch.intercept.newValue !== false;
+  if (!ch.enabled) return;
   chrome.action.setBadgeText({ text: ch.enabled.newValue === false ? "off" : "" }).catch(() => {});
   chrome.tabs.query({}).then((tabs) => tabs.forEach((t) => t.id != null && pushToTab(t.id))).catch(() => {});
 });

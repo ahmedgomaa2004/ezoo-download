@@ -248,17 +248,24 @@ const tick = () => new Promise((r) => setTimeout(r, 20));
     localStore.enabled = false;
     listeners.store({ enabled: { newValue: false } }, "local");
     const before = sent.length;
-    await dl({ url: "https://example.com/while-off.zip" });
-    assert.strictEqual(sent.length, before, "off: the browser keeps its downloads");
+    await ignoredSync({ url: "https://example.com/while-off.zip" });
+    assert.strictEqual(sent.length, before, "off: the browser keeps its downloads synchronously");
     const cfg = await new Promise((r) => listeners.msg({ type: "swiftget-config" }, { tab: { id: 7, url: tabUrl } }, r));
     assert.strictEqual(cfg.enabled, false, "off: no buttons on videos");
     const n = tabMsgs.length;
     await ctx.pushToTab(7);
     assert.strictEqual(tabMsgs.slice(n).pop().items.length, 0, "off: nothing offered on the page");
     localStore.enabled = true;
+    listeners.store({ enabled: { newValue: true } }, "local");
     await dl({ url: "https://example.com/while-on.zip" });
     assert.strictEqual(sent.length, before + 1, "on again: back to the app");
-    console.log("on / off switch: off leaves everything to the browser");
+    // intercept off also returns synchronously without calling suggest()
+    localStore.intercept = false;
+    listeners.store({ intercept: { newValue: false } }, "local");
+    await ignoredSync({ url: "https://example.com/intercept-off.zip" });
+    localStore.intercept = true;
+    listeners.store({ intercept: { newValue: true } }, "local");
+    console.log("on / off switch: off and intercept=false ignore synchronously without suggest()");
   }
   // a DASH stream (.mpd): offered, its qualities come from the app
   {

@@ -171,6 +171,40 @@ const run = (s, code) => vm.runInContext(code, s.ctx);
     assert.strictEqual(dec.take, true, "active download bypasses passive cooldown to launch app");
     assert.strictEqual(running, true);
   }
+
+  // 10. stale cached appConfig must not suppress launching closed app (#91)
+  {
+    let running = true;
+    let exts = ["pdf"];
+    s = load({
+      fetchPortUp: false,
+      helper: (m) => {
+        if (!running && !m.start) return { error: "down" };
+        if (!running && m.start) running = true;
+        if (m.path === "/config") return { status: 200, body: JSON.stringify({ captureExts: exts, skipSites: [], skipAddresses: [], skipKey: "alt", forceKey: "none", torrents: true }) };
+        return { status: 200, body: JSON.stringify({ ok: true }) };
+      },
+    });
+    await run(s, `getConfig()`);
+    // User updates rules in app to include zip, then closes app.
+    exts = ["zip"];
+    running = false;
+    s.posted.length = 0;
+    // Fresh cache (< 60s) excluding .zip still skips launch fast.
+    const freshDec = await run(s, `decide({ id: 3, state: "in_progress", startTime: new Date().toISOString(), url: "https://example.com/app.zip", filename: "app.zip" })`);
+    assert.strictEqual(freshDec.take, false);
+    assert.strictEqual(freshDec.why, "rules");
+    assert.strictEqual(running, false, "fresh excluded cache must not launch app");
+    assert.ok(!s.posted.some((x) => x.start === true), "fresh cache sent no start ping");
+    // Stale cache (>= 60s) falls through to launch app and refresh config.
+    run(s, `configAt = Date.now() - 61000`);
+    const staleDec = await run(s, `decide({ id: 4, state: "in_progress", startTime: new Date().toISOString(), url: "https://example.com/app.zip", filename: "app.zip" })`);
+    assert.strictEqual(staleDec.take, true, "stale cache must launch app and pick up updated rules");
+    assert.strictEqual(running, true);
+    assert.ok(s.posted.some((x) => x.path === "/ping" && x.start === true), "stale cache launched via native helper");
+    assert.ok(s.posted.some((x) => x.path === "/config"), "stale cache refreshed /config");
+    console.log("stale config cache: fresh skips launch, stale refreshes and launches");
+  }
   console.log("helper.sim: all good");
   process.exit(0);
 })().catch((e) => {
