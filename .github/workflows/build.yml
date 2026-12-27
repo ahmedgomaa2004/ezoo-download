@@ -231,6 +231,11 @@ jobs:
               Select-Object -First 40 | ForEach-Object { Write-Host "::error::$($_.Line.Trim())" }
             throw "engine tests failed (exit $code)"
           }
+      - name: Run app tests
+        shell: pwsh
+        run: |
+          cargo test -p swiftget --bin EzooDownload
+          if ($LASTEXITCODE -ne 0) { throw "app tests failed (exit $LASTEXITCODE)" }
       - name: Check dependencies for known vulnerabilities
         shell: pwsh
         run: |
