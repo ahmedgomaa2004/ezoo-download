@@ -8,9 +8,9 @@ name: Build Ezoo Download for Windows
 
 on:
   push:
-    # the Android work has its own build (android.yml)
-    branches-ignore:
-      - android
+    # Run push builds only on main (PR branches are already built via pull_request).
+    branches:
+      - main
     paths-ignore:
       - "README.md"
       - "docs/**"
@@ -26,6 +26,10 @@ on:
         description: "Also build the Windows 7 / 8 / 8.1 legacy installer"
         type: boolean
         default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

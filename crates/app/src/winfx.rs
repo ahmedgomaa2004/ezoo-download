@@ -126,10 +126,12 @@ pub(crate) fn ctrl_shortcut_letter(
     }
     let text = logical.filter(|s| !s.is_empty())?;
     let idx = (physical_latin as u8 - b'a') as usize;
-    if !shift && text != LOWER[idx] {
-        Some(LOWER[idx])
-    } else if shift && !text.is_ascii() {
-        Some(UPPER[idx])
+    if !text.is_ascii() {
+        // Non-Latin layout (Arabic, Russian, etc.): map physical key to Latin letter.
+        Some(if shift { UPPER[idx] } else { LOWER[idx] })
+    } else if !shift && text.len() == 1 && text.as_bytes()[0].is_ascii_uppercase() {
+        // CapsLock on any Latin layout (QWERTY, AZERTY, etc.): lowercase the logical letter.
+        Some(LOWER[(text.as_bytes()[0] - b'A') as usize])
     } else {
         None
     }
@@ -649,6 +651,13 @@ where
                     f(p.clone());
                 }
             }
+            WindowEvent::Destroyed => {
+                DROP_HANDLERS.with(|m| {
+                    if let Ok(mut m) = m.try_borrow_mut() {
+                        m.remove(&key);
+                    }
+                });
+            }
             WindowEvent::Focused(false) => {
                 ctrl = false;
                 alt = false;
@@ -894,6 +903,11 @@ mod tests {
         assert_eq!(ctrl_shortcut_letter('z', Some("ئ"), true, false, true), Some("Z"));
         // Normal English lowercase passes through untouched
         assert_eq!(ctrl_shortcut_letter('c', Some("c"), true, false, false), None);
+        // Latin alternate layouts (e.g. AZERTY: physical KeyQ -> logical 'a') are NOT remapped
+        assert_eq!(ctrl_shortcut_letter('q', Some("a"), true, false, false), None);
+        assert_eq!(ctrl_shortcut_letter('w', Some("z"), true, false, false), None);
+        // AZERTY with CapsLock still lowercases the logical letter ('A' -> 'a'), not physical 'q'
+        assert_eq!(ctrl_shortcut_letter('q', Some("A"), true, false, false), Some("a"));
         // Ctrl+Shift+C on English passes through untouched
         assert_eq!(ctrl_shortcut_letter('c', Some("C"), true, false, true), None);
         // AltGr (Ctrl+Alt) must never be intercepted
