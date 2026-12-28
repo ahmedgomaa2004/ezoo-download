@@ -79,6 +79,8 @@ pub(crate) struct VideoExtra {
     pub(crate) source_key: Option<String>,
     /// "With subtitles": the subtitles to fetch next to it ("srt:ar")
     pub(crate) subs: Option<String>,
+    /// chapter markers to embed when muxing/finalizing
+    pub(crate) chapters: Vec<swiftget_engine::Chapter>,
 }
 
 /// State of the "Download File Info" window (shared with background threads).

@@ -1,6 +1,6 @@
 // node extension/test/yt-core.test.js
 const assert = require("assert");
-const { parseStream, videoIdOf, buildOptions, cleanYoutubeTitle } = require("../yt-core.js");
+const { parseStream, videoIdOf, buildOptions, markOtherFormats, cleanYoutubeTitle } = require("../yt-core.js");
 
 const base = "https://rr3---sn-abc.googlevideo.com/videoplayback?expire=1&id=o-AB&pot=TOKEN&n=xyz&sig=S";
 const url = (itag, mime, clen, dur, extra = "") =>
@@ -73,4 +73,37 @@ assert.deepStrictEqual(buildOptions({ a: parseStream(url(137, "video/mp4", 1, "1
 }
 
 assert.strictEqual(cleanYoutubeTitle("(3) My video: part 1 - YouTube"), "My video_ part 1");
+
+// markOtherFormats: 1 primary per height (non-AV1 > MP4 > WebM > MKV > fps > size), audio & non-res stay primary
+{
+  const input = [
+    { key: "1080p60|MP4 AV1", quality: "1080p60", ext: "mp4", codec: "AV1", size: 200e6, label: "1080p60 Full HD · MP4 AV1" },
+    { key: "1080p60|WEBM", quality: "1080p60", ext: "webm", codec: "VP9", size: 250e6, label: "1080p60 Full HD · WEBM" },
+    { key: "1080p60|MP4", quality: "1080p60", ext: "mp4", codec: "H.264", size: 300e6, label: "1080p60 Full HD · MP4" },
+    { key: "1080p|MP4", quality: "1080p", ext: "mp4", codec: "H.264", size: 220e6, label: "1080p Full HD · MP4" },
+    { key: "720p|WEBM", quality: "720p", ext: "webm", codec: "VP9", size: 100e6, label: "720p HD · WEBM" },
+    { key: "720p|MP4", quality: "720p", ext: "mp4", codec: "H.264", size: 90e6, label: "720p HD · MP4" },
+    { key: "480p|MP4 AV1", quality: "480p", ext: "mp4", codec: "AV1", size: 40e6, label: "480p SD · MP4 AV1" },
+    { key: "480p|WEBM", quality: "480p", ext: "webm", codec: "VP9", size: 50e6, label: "480p SD · WEBM" },
+    { key: "WATERMARKED|MP4+A", quality: "WATERMARKED", ext: "mp4", codec: "H.264", size: 20e6, label: "WATERMARKED · MP4" },
+    { key: "audio|M4A", quality: "audio", ext: "m4a", codec: "", size: 3e6, label: "Audio only · M4A" },
+    { key: "audio|MP3", quality: "mp3", ext: "mp3", codec: "", size: 4e6, label: "Audio · MP3 192k" },
+  ];
+  const snapshot = JSON.stringify(input);
+  const grouped = markOtherFormats(input);
+  assert.strictEqual(JSON.stringify(input), snapshot, "markOtherFormats must not mutate input");
+  const primaryKeys = grouped.filter((o) => !o.other).map((o) => o.key);
+  const otherKeys = grouped.filter((o) => o.other).map((o) => o.key);
+  assert.deepStrictEqual(primaryKeys, ["1080p60|MP4", "720p|MP4", "480p|WEBM", "WATERMARKED|MP4+A", "audio|M4A", "audio|MP3"]);
+  assert.deepStrictEqual(otherKeys, ["1080p60|MP4 AV1", "1080p60|WEBM", "1080p|MP4", "720p|WEBM", "480p|MP4 AV1"]);
+
+  // single variant per resolution: nothing marked other
+  const single = [
+    { key: "1080p|MP4", quality: "1080p", ext: "mp4", codec: "H.264", size: 100 },
+    { key: "720p|MP4", quality: "720p", ext: "mp4", codec: "H.264", size: 50 },
+    { key: "audio|M4A", quality: "audio", ext: "m4a", codec: "", size: 10 },
+  ];
+  assert(markOtherFormats(single).every((o) => o.other === false));
+}
+
 console.log("yt-core: all tests passed;", opts.map((o) => o.label).join(" | "));

@@ -204,6 +204,14 @@ jobs:
           Run @("-ss", "1.2", "-i", "$t/s.ts", "-t", "1.5", "-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", "-f", "mp4") "$t/o6.mp4"
           Run @("-ss", "1.2", "-i", "$t/s.ts", "-t", "1.5", "-map", "0:v:0?", "-map", "0:a:0?", "-c:v", "libopenh264", "-b:v", "2000k", "-vf", "format=yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4") "$t/o7.mp4"
           Run @("-ss", "1", "-i", "$t/v.webm", "-t", "1", "-c:v", "libopenh264", "-b:v", "1000k", "-vf", "format=yuv420p", "-an", "-f", "mp4") "$t/o8.mp4"
+          # Chapter embedding via ffmetadata demuxer (#86)
+          [System.IO.File]::WriteAllText("$t/ch.ffmeta", ";FFMETADATA1`n[CHAPTER]`nTIMEBASE=1/1000`nSTART=0`nEND=1000`ntitle=Intro`n[CHAPTER]`nTIMEBASE=1/1000`nSTART=1000`nEND=2000`ntitle=Part Two`n", [System.Text.UTF8Encoding]::new($false))
+          Run @("-i", "$t/v.mp4", "-i", "$t/a.m4a", "-f", "ffmetadata", "-i", "$t/ch.ffmeta", "-map", "0:v:0", "-map", "1:a:0", "-map_chapters", "2", "-c", "copy", "-movflags", "+faststart", "-f", "mp4") "$t/o9.mp4"
+          $chProbe = (& $ff -hide_banner -i "$t/o9.mp4" 2>&1) | Out-String
+          if ($chProbe -notmatch "Chapter #0:0" -or $chProbe -notmatch "Part Two") { throw "our ffmpeg dropped MP4 chapters:`n$chProbe" }
+          Run @("-i", "$t/v.webm", "-i", "$t/a.webm", "-f", "ffmetadata", "-i", "$t/ch.ffmeta", "-map", "0:v:0", "-map", "1:a:0", "-map_chapters", "2", "-c", "copy", "-f", "webm") "$t/o10.webm"
+          $chWebm = (& $ff -hide_banner -i "$t/o10.webm" 2>&1) | Out-String
+          if ($chWebm -notmatch "Chapter #0:0" -or $chWebm -notmatch "Part Two") { throw "our ffmpeg dropped WebM chapters:`n$chWebm" }
           if (-not ((& $ff -hide_banner -protocols 2>&1) -match "http")) { throw "our ffmpeg can't read http" }
           Write-Host "our ffmpeg: $((Get-Item $ff).Length / 1MB) MB, all checks passed"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0

@@ -2,6 +2,7 @@
 //! Uses ffmpeg in "copy" mode: no re-encoding, so it takes seconds and keeps
 //! the original quality.
 
+use crate::model::Chapter;
 use anyhow::{bail, Context};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -122,6 +123,75 @@ pub fn run_watched(
     Ok(())
 }
 
+/// Escape a value for the FFMETADATA1 format.
+fn escape_ffmetadata(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '=' => out.push_str("\\="),
+            ';' => out.push_str("\\;"),
+            '#' => out.push_str("\\#"),
+            '\n' => out.push_str("\\\n"),
+            '\r' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Format video chapters as an `;FFMETADATA1` document (TIMEBASE=1/1000).
+/// Returns an empty string when there are no valid chapters to emit.
+pub fn format_ffmetadata_chapters(chapters: &[Chapter]) -> String {
+    let mut body = String::new();
+    for c in chapters {
+        if !c.start_secs.is_finite() || !c.end_secs.is_finite() || c.start_secs < 0.0 || c.end_secs <= c.start_secs {
+            continue;
+        }
+        let title = c.title.trim();
+        if title.is_empty() {
+            continue;
+        }
+        let start_ms = (c.start_secs * 1000.0).round() as u64;
+        let end_ms = (c.end_secs * 1000.0).round() as u64;
+        if end_ms <= start_ms {
+            continue;
+        }
+        body.push_str(&format!(
+            "[CHAPTER]\nTIMEBASE=1/1000\nSTART={start_ms}\nEND={end_ms}\ntitle={}\n",
+            escape_ffmetadata(title)
+        ));
+    }
+    if body.is_empty() {
+        String::new()
+    } else {
+        format!(";FFMETADATA1\n{body}")
+    }
+}
+
+/// RAII temporary `.ffmeta` file removed automatically when dropped.
+struct TempMeta(PathBuf);
+
+impl TempMeta {
+    fn write(near: &Path, content: &str) -> anyhow::Result<Self> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = near.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "out".into());
+        let path = near.with_file_name(format!(".{name}.{}.{n}.ffmeta", std::process::id()));
+        std::fs::write(&path, content.as_bytes()).context("could not write chapter metadata file")?;
+        Ok(Self(path))
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempMeta {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 pub fn merge(
     video: &Path,
     audio: &Path,
@@ -130,23 +200,65 @@ pub fn merge(
     on: &dyn Fn(f64),
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> anyhow::Result<()> {
+    merge_with_chapters(video, audio, output, final_name, &[], on, cancel)
+}
+
+/// Merge separate video and audio files, optionally embedding chapters via
+/// `ffmetadata`. If embedding chapters fails (e.g. an older bundled ffmpeg
+/// without `ffmetadata`), retries once without chapters so downloads succeed.
+pub fn merge_with_chapters(
+    video: &Path,
+    audio: &Path,
+    output: &Path,
+    final_name: &str,
+    chapters: &[Chapter],
+    on: &dyn Fn(f64),
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> anyhow::Result<()> {
     let Some(ffmpeg) = find_ffmpeg() else {
         bail!("{MISSING}");
     };
     let format = format_for(final_name);
     let expected = len_of(video) + len_of(audio);
-    let mut cmd = Command::new(&ffmpeg);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-        .arg(video)
-        .arg("-i")
-        .arg(audio)
-        .args(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"]);
-    if format == "mp4" && expected < FASTSTART_UP_TO {
-        // play while still loading, like normal web videos
-        cmd.args(["-movflags", "+faststart"]);
-    }
-    cmd.args(["-f", format]).arg(output);
-    run_watched(&mut cmd, output, expected, on, cancel).map_err(|e| match e.downcast::<crate::http_download::Cancelled>() {
+    let run_once = |meta: Option<&Path>| -> anyhow::Result<()> {
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(video)
+            .arg("-i")
+            .arg(audio);
+        if let Some(m) = meta {
+            cmd.args(["-f", "ffmetadata", "-i"])
+                .arg(m)
+                .args(["-map", "0:v:0", "-map", "1:a:0", "-map_chapters", "2", "-c", "copy"]);
+        } else {
+            cmd.args(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"]);
+        }
+        if format == "mp4" && expected < FASTSTART_UP_TO {
+            // play while still loading, like normal web videos
+            cmd.args(["-movflags", "+faststart"]);
+        }
+        cmd.args(["-f", format]).arg(output);
+        run_watched(&mut cmd, output, expected, on, cancel)
+    };
+    let meta_text = (format != "mp3").then(|| format_ffmetadata_chapters(chapters)).filter(|s| !s.is_empty());
+    let res = match meta_text.and_then(|txt| match TempMeta::write(output, &txt) {
+        Ok(tm) => Some(tm),
+        Err(e) => {
+            eprintln!("chapters skipped ({e})");
+            None
+        }
+    }) {
+        Some(tm) => match run_once(Some(tm.path())) {
+            Ok(()) => Ok(()),
+            Err(e) if e.is::<crate::http_download::Cancelled>() => Err(e),
+            Err(e) => {
+                eprintln!("chapters could not be embedded ({e}), retrying without chapters");
+                run_once(None)
+            }
+        },
+        None => run_once(None),
+    };
+    res.map_err(|e| match e.downcast::<crate::http_download::Cancelled>() {
         Ok(c) => anyhow::Error::new(c),
         Err(e) => anyhow::anyhow!("ffmpeg could not merge video and audio: {e}"),
     })
@@ -158,20 +270,57 @@ pub const MISSING: &str = "ffmpeg.exe is missing from the \"tools\" folder of Ez
 /// A joined stream (HLS, a .ts file) into an ordinary MP4 file: plays in
 /// every player, with seeking. Nothing is re-encoded.
 pub fn ts_to_mp4(input: &Path, output: &Path, on: &dyn Fn(f64), cancel: Option<&tokio_util::sync::CancellationToken>) -> anyhow::Result<()> {
+    ts_to_mp4_with_chapters(input, output, &[], on, cancel)
+}
+
+/// The same as [`ts_to_mp4`], optionally embedding chapters via `ffmetadata`
+/// with a fallback retry without chapters if embedding fails.
+pub fn ts_to_mp4_with_chapters(
+    input: &Path,
+    output: &Path,
+    chapters: &[Chapter],
+    on: &dyn Fn(f64),
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> anyhow::Result<()> {
     let Some(ffmpeg) = find_ffmpeg() else {
         bail!("{MISSING}");
     };
     // an MP4 file is a bit smaller than the stream it comes from
     let expected = len_of(input) * 95 / 100;
-    let mut cmd = Command::new(&ffmpeg);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "mpegts", "-i"])
-        .arg(input)
-        .args(["-map", "0:v?", "-map", "0:a?", "-c", "copy"]);
-    if expected < FASTSTART_UP_TO {
-        cmd.args(["-movflags", "+faststart"]);
-    }
-    cmd.args(["-f", "mp4"]).arg(output);
-    let r = run_watched(&mut cmd, output, expected, on, cancel);
+    let run_once = |meta: Option<&Path>| -> anyhow::Result<()> {
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "mpegts", "-i"]).arg(input);
+        if let Some(m) = meta {
+            cmd.args(["-f", "ffmetadata", "-i"])
+                .arg(m)
+                .args(["-map", "0:v?", "-map", "0:a?", "-map_chapters", "1", "-c", "copy"]);
+        } else {
+            cmd.args(["-map", "0:v?", "-map", "0:a?", "-c", "copy"]);
+        }
+        if expected < FASTSTART_UP_TO {
+            cmd.args(["-movflags", "+faststart"]);
+        }
+        cmd.args(["-f", "mp4"]).arg(output);
+        run_watched(&mut cmd, output, expected, on, cancel)
+    };
+    let meta_text = Some(format_ffmetadata_chapters(chapters)).filter(|s| !s.is_empty());
+    let r = match meta_text.and_then(|txt| match TempMeta::write(output, &txt) {
+        Ok(tm) => Some(tm),
+        Err(e) => {
+            eprintln!("chapters skipped ({e})");
+            None
+        }
+    }) {
+        Some(tm) => match run_once(Some(tm.path())) {
+            Ok(()) => Ok(()),
+            Err(e) if e.is::<crate::http_download::Cancelled>() => Err(e),
+            Err(e) => {
+                eprintln!("chapters could not be embedded ({e}), retrying without chapters");
+                run_once(None)
+            }
+        },
+        None => run_once(None),
+    };
     let made = std::fs::metadata(output).map(|m| m.len() > 0).unwrap_or(false);
     match r {
         Ok(()) if made => Ok(()),
@@ -185,6 +334,54 @@ pub fn ts_to_mp4(input: &Path, output: &Path, on: &dyn Fn(f64), cancel: Option<&
                 return Err(e);
             }
             bail!("ffmpeg could not make the MP4 file: {e}")
+        }
+    }
+}
+
+/// Embed chapter markers into an already-downloaded single video file
+/// (`mp4`/`mkv`/`webm`/`mov`/`m4v`) without re-encoding.
+pub fn embed_chapters(
+    input: &Path,
+    output: &Path,
+    final_name: &str,
+    chapters: &[Chapter],
+    on: &dyn Fn(f64),
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> anyhow::Result<()> {
+    let Some(ffmpeg) = find_ffmpeg() else {
+        bail!("{MISSING}");
+    };
+    let meta_text = format_ffmetadata_chapters(chapters);
+    if meta_text.is_empty() {
+        bail!("no valid chapters to embed");
+    }
+    let meta = TempMeta::write(output, &meta_text)?;
+    let format = format_for(final_name);
+    let expected = len_of(input);
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(input)
+        .args(["-f", "ffmetadata", "-i"])
+        .arg(meta.path())
+        .args(["-map", "0", "-map_chapters", "1", "-c", "copy"]);
+    if format == "mp4" && expected < FASTSTART_UP_TO {
+        cmd.args(["-movflags", "+faststart"]);
+    }
+    cmd.args(["-f", format]).arg(output);
+    let r = run_watched(&mut cmd, output, expected, on, cancel);
+    let made = std::fs::metadata(output).map(|m| m.len() > 0).unwrap_or(false);
+    match r {
+        Ok(()) if made => Ok(()),
+        Ok(()) => {
+            let _ = std::fs::remove_file(output);
+            bail!("ffmpeg could not embed chapters: nothing was written")
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(output);
+            if e.is::<crate::http_download::Cancelled>() {
+                return Err(e);
+            }
+            bail!("ffmpeg could not embed chapters: {e}")
         }
     }
 }
@@ -367,5 +564,74 @@ mod tests {
         assert_eq!(format_for("a [1080p].mp4"), "mp4");
         assert_eq!(format_for("a.webm"), "webm");
         assert_eq!(format_for("a.mkv"), "matroska");
+    }
+
+    #[test]
+    fn ffmetadata_escapes_special_chars_and_formats_timestamps() {
+        assert_eq!(format_ffmetadata_chapters(&[]), "");
+        let ch = vec![
+            Chapter { title: "Intro = 1; #test\\ok\nline2\r".into(), start_secs: 0.0, end_secs: 1.25 },
+            Chapter { title: "Skip zero".into(), start_secs: 2.0, end_secs: 2.0 },
+            Chapter { title: "   ".into(), start_secs: 2.0, end_secs: 3.0 },
+            Chapter { title: "Outro".into(), start_secs: 1.25, end_secs: 10.5 },
+        ];
+        let s = format_ffmetadata_chapters(&ch);
+        assert_eq!(
+            s,
+            ";FFMETADATA1\n\
+             [CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1250\ntitle=Intro \\= 1\\; \\#test\\\\ok\\\nline2\n\
+             [CHAPTER]\nTIMEBASE=1/1000\nSTART=1250\nEND=10500\ntitle=Outro\n"
+        );
+    }
+
+    #[test]
+    fn merges_video_and_audio_with_chapters() {
+        let Some(ffmpeg) = find_ffmpeg() else { return };
+        let dir = std::env::temp_dir().join(format!("swiftget-mux-ch-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let (v, a) = (dir.join("v.mp4"), dir.join("a.m4a"));
+        let gen = |args: &[&str]| {
+            let ok = Command::new(&ffmpeg).args(["-hide_banner", "-loglevel", "error", "-y"]).args(args).status().unwrap();
+            assert!(ok.success());
+        };
+        gen(&["-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=2", "-c:v", "mpeg4", "-an", v.to_str().unwrap()]);
+        gen(&["-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:a", "aac", "-vn", a.to_str().unwrap()]);
+        let out = dir.join("Clip [1080p].mp4.sgpart");
+        let ch = vec![
+            Chapter { title: "Intro = 1; #test".into(), start_secs: 0.0, end_secs: 1.0 },
+            Chapter { title: "Part Two".into(), start_secs: 1.0, end_secs: 2.0 },
+        ];
+        merge_with_chapters(&v, &a, &out, "Clip [1080p].mp4", &ch, &|_| {}, None).unwrap();
+        let probe = Command::new(&ffmpeg).arg("-i").arg(&out).output().unwrap();
+        let info = String::from_utf8_lossy(&probe.stderr);
+        assert!(info.contains("Chapter #0:0"), "{info}");
+        assert!(info.contains("Intro = 1; #test"), "{info}");
+        assert!(info.contains("Part Two"), "{info}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embeds_chapters_in_single_mp4() {
+        let Some(ffmpeg) = find_ffmpeg() else { return };
+        let dir = std::env::temp_dir().join(format!("swiftget-embed-ch-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let v = dir.join("v.mp4.sgpart");
+        let ok = Command::new(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=2", "-c:v", "mpeg4", "-an", "-f", "mp4"])
+            .arg(&v)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let out = dir.join("v.mp4.chtmp");
+        let ch = vec![
+            Chapter { title: "Opening".into(), start_secs: 0.0, end_secs: 1.0 },
+            Chapter { title: "Ending".into(), start_secs: 1.0, end_secs: 2.0 },
+        ];
+        embed_chapters(&v, &out, "v.mp4", &ch, &|_| {}, None).unwrap();
+        let probe = Command::new(&ffmpeg).arg("-i").arg(&out).output().unwrap();
+        let info = String::from_utf8_lossy(&probe.stderr);
+        assert!(info.contains("Chapter #0:0"), "{info}");
+        assert!(info.contains("Opening") && info.contains("Ending"), "{info}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

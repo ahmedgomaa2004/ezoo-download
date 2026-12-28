@@ -495,6 +495,7 @@ impl Manager {
                 .map(|e| e.text()),
             replace_file: replace,
             subs: req.subs.clone().filter(|s| !s.trim().is_empty()),
+            chapters: crate::model::sanitize_chapters(req.chapters.clone()),
         };
         let mut rec = rec;
         if early {

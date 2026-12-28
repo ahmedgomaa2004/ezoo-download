@@ -946,6 +946,7 @@ pub(crate) fn handle_api(ui: &Ui, event: api::ApiEvent) {
                 source_page: req.source_page,
                 source_key: req.source_key,
                 subs: req.subs.filter(|s| s.len() < 2000),
+                chapters: swiftget_engine::sanitize_chapters(req.chapters),
             };
             let s = ui.ctx.mgr.settings();
             if !s.show_start_dialog && ui.ctx.mgr.find_url(&req.url).is_none() {
@@ -958,6 +959,7 @@ pub(crate) fn handle_api(ui: &Ui, event: api::ApiEvent) {
                     source_page: extra.source_page,
                     source_key: extra.source_key,
                     subs: extra.subs,
+                    chapters: extra.chapters,
                     start: true,
                     ..Default::default()
                 });

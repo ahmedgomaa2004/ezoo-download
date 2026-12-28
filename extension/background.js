@@ -724,7 +724,7 @@ function browserRequest(...urls) {
   return null;
 }
 
-async function sendToApp({ url, audioUrl, referrer, fileName, headers, sourcePage, sourceKey, alsoUrl, clip, store, form, subs }) {
+async function sendToApp({ url, audioUrl, referrer, fileName, headers, sourcePage, sourceKey, alsoUrl, clip, store, form, subs, chapters }) {
   const { port } = await getOpts();
   // the browser's own request for this file: its headers go along (the app
   // keeps its own Accept / Range); its cookie is the one the site really got
@@ -745,6 +745,7 @@ async function sendToApp({ url, audioUrl, referrer, fileName, headers, sourcePag
     fileName: fileName || null,
     clip: clip || null,
     subs: subs || null,
+    ...(Array.isArray(chapters) && chapters.length ? { chapters } : {}),
     ...(form ? form : {}),
   };
   const r = await fetchWithTimeout(
@@ -1268,12 +1269,14 @@ async function readTab(tabId) {
 }
 
 function optionItems(resolved, source) {
-  // the video's subtitles go with every quality (the "With subtitles" tab)
+  // the video's subtitles and chapters go with every quality
   const subtitles = resolved.subtitles || [];
-  return resolved.options.map((o) => ({
+  const chapters = Array.isArray(resolved.chapters) ? resolved.chapters : [];
+  return markOtherFormats(resolved.options).map((o) => ({
     label: o.label,
     sub: o.sub,
-    yt: { ...o, title: resolved.title, source, subtitles },
+    other: !!o.other,
+    yt: { ...o, title: resolved.title, source, subtitles, chapters },
   }));
 }
 
@@ -1305,7 +1308,9 @@ async function itemsForTab(tabId) {
       items.push(...optionItems(yt.resolved, `https://www.youtube.com/watch?v=${yt.videoId}`));
     } else {
       // fallback: streams captured from the player itself
-      for (const o of buildOptions(yt.streams, appConfig && appConfig.mp3Kbps)) items.push({ label: o.label, sub: o.sub, yt: o });
+      for (const o of markOtherFormats(buildOptions(yt.streams, appConfig && appConfig.mp3Kbps))) {
+        items.push({ label: o.label, sub: o.sub, other: !!o.other, yt: o });
+      }
       if (!items.length) {
         if (yt.resolving) {
           items.push({ label: "Getting video qualities…", sub: "This takes a few seconds", disabled: true });
@@ -1618,6 +1623,7 @@ async function downloadVideo(option, pageTitle, pageUrl, clip, store, subs) {
     clip,
     store,
     subs,
+    chapters: option.chapters,
   });
 }
 
@@ -1678,7 +1684,15 @@ async function askApp(page, referer, startApp = false) {
   );
   const data = await r.json();
   return data.ok
-    ? { resolved: { title: data.title, site: data.site, options: data.options, subtitles: data.subtitles || [] } }
+    ? {
+        resolved: {
+          title: data.title,
+          site: data.site,
+          options: data.options,
+          subtitles: data.subtitles || [],
+          chapters: Array.isArray(data.chapters) ? data.chapters : [],
+        },
+      }
     : { resolveError: data.error || "unknown error" };
 }
 

@@ -80,6 +80,9 @@ pub struct AddRequest {
     /// "With subtitles": "srt:ar,en" fetched next to the video when done
     #[serde(default)]
     pub subs: Option<String>,
+    /// chapter markers to embed when muxing/finalizing
+    #[serde(default)]
+    pub chapters: Vec<swiftget_engine::Chapter>,
 }
 
 /// "Subtitles": only the subtitles of a video page, saved in the video folder.
@@ -770,7 +773,7 @@ fn handle(mut req: Request, door: Door, config: &impl Fn() -> String, on_event: 
                 let referer = r.referer.as_deref().filter(|u| is_http(u));
                 let body = match swiftget_engine::ytdlp::resolve_for(&r.url, cookies, referer) {
                     Ok(info) => serde_json::json!({
-                        "ok": true, "title": info.title, "site": info.site, "options": info.options, "subtitles": info.subtitles
+                        "ok": true, "title": info.title, "site": info.site, "options": info.options, "subtitles": info.subtitles, "chapters": info.chapters
                     }),
                     Err(e) => serde_json::json!({ "ok": false, "error": crate::err_text(&format!("{e:#}")) }),
                 };

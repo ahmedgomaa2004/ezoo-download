@@ -366,6 +366,8 @@
     .item { padding: 6px 10px; cursor: default; border-bottom: 1px solid #eef1f5; display: flex; gap: 6px; }
     .item:last-child { border-bottom: 0; }
     .item:hover { background: #e8f0fe; }
+    .other-toggle { color: #4a5566; font-weight: 600; background: #f8fafc; justify-content: flex-start; padding: 6px 10px; }
+    .other-toggle:hover { background: #edf2f7; }
     .num { color: #6b7686; min-width: 16px; text-align: right; }
     .body { flex: 1; min-width: 0; }
     .t { font-weight: 600; display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
@@ -541,7 +543,7 @@
         list
       )
     );
-    const b = { host, root, video, open: false, own: null, loading: false, dx: null, dy: null, help: false, place: sitePlace, auto: null };
+    const b = { host, root, video, open: false, own: null, loading: false, dx: null, dy: null, help: false, place: sitePlace, auto: null, showOther: false };
     const grab = root.getElementById("grab");
     // drag: move it anywhere on the video; a short press is a click
     let down = null;
@@ -650,6 +652,7 @@
     b.ownFor = "";
     b.loading = false;
     b.open = false;
+    b.showOther = false;
     renderOne(b);
   }
 
@@ -896,7 +899,7 @@
     let n = 0;
     const shown = mode === "with" ? list.filter((m) => m.yt && !m.disabled && !isAudioOnly(m.yt)) : list;
     const send = (m) => (mode === "with" ? download(b, m, subsChoice(b, subs)) : download(b, m));
-    shown.forEach((m) => {
+    const appendRow = (m) => {
       const d = describe(m);
       const t = el("div", { class: "t" }, el("span", { text: d.main }));
       if (d.tag) t.append(el("span", { class: "tag " + d.tag.replace(/\s/g, "").replace(/^(\d)K$/, "K$1"), text: d.tag }));
@@ -920,7 +923,35 @@
         });
       }
       box.appendChild(row);
-    });
+    };
+    const primary = shown.filter((m) => !m.other);
+    const others = shown.filter((m) => m.other);
+    primary.forEach(appendRow);
+    if (others.length) {
+      const toggle = el(
+        "div",
+        {
+          class: "item other-toggle",
+          tabindex: "0",
+          role: "button",
+          "aria-expanded": b.showOther ? "true" : "false",
+          text: `${b.showOther ? "▾" : "▸"} Other formats (${others.length})`,
+        }
+      );
+      const flip = () => {
+        b.showOther = !b.showOther;
+        renderOne(b);
+      };
+      toggle.addEventListener("click", flip);
+      toggle.addEventListener("keydown", (e) => {
+        if ((e.key === "Enter" || e.key === " ") && e.isTrusted) {
+          e.preventDefault();
+          flip();
+        }
+      });
+      box.appendChild(toggle);
+      if (b.showOther) others.forEach(appendRow);
+    }
   }
 
   // a choice of sound only (no picture: no subtitles to go with it)

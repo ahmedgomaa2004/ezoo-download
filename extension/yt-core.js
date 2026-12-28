@@ -255,6 +255,66 @@ function cleanYoutubeTitle(title) {
     .slice(0, 120) || "video";
 }
 
+/**
+ * Group video quality choices by base height and mark alternate variants with
+ * `other: true`, keeping one best primary row per resolution bucket.
+ * Priority per resolution: non-AV1 > MP4 > WebM > MKV > higher fps > larger size/kbps.
+ * Audio choices and non-resolution video labels are always kept primary (`other: false`).
+ * Never mutates the input array or its items.
+ */
+function markOtherFormats(options) {
+  const list = Array.isArray(options) ? options : [];
+  const parseRes = (o) => {
+    const q = (o && o.quality) || "";
+    const m = /^(\d+)p(\d+)?$/i.exec(q);
+    if (!m) return null;
+    return { h: Number(m[1]), fps: m[2] ? Number(m[2]) : 30 };
+  };
+  const isAv1 = (o) => {
+    const c = ((o && o.codec) || "").toUpperCase();
+    return c === "AV1" || /\bAV1\b/i.test((o && o.label) || "") || /\bAV1\b/i.test((o && o.key) || "");
+  };
+  const extRank = (ext) => {
+    switch ((ext || "").toLowerCase()) {
+      case "mp4":
+        return 3;
+      case "webm":
+        return 2;
+      case "mkv":
+        return 1;
+      default:
+        return 0;
+    }
+  };
+  const better = (a, b) => {
+    if (a.nonAv1 !== b.nonAv1) return a.nonAv1 > b.nonAv1;
+    if (a.ext !== b.ext) return a.ext > b.ext;
+    if (a.fps !== b.fps) return a.fps > b.fps;
+    if (a.size !== b.size) return a.size > b.size;
+    return a.kbps > b.kbps;
+  };
+  const winners = new Map();
+  list.forEach((o, idx) => {
+    const res = parseRes(o);
+    if (!res) return;
+    const score = {
+      idx,
+      nonAv1: isAv1(o) ? 0 : 1,
+      ext: extRank(o.ext),
+      fps: res.fps,
+      size: Number(o.size) || 0,
+      kbps: Number(o.kbps) || 0,
+    };
+    const prev = winners.get(res.h);
+    if (!prev || better(score, prev)) winners.set(res.h, score);
+  });
+  return list.map((o, idx) => {
+    const res = parseRes(o);
+    if (!res) return { ...o, other: false };
+    return { ...o, other: winners.get(res.h).idx !== idx };
+  });
+}
+
 if (typeof module !== "undefined") {
-  module.exports = { YT_ITAGS, parseStream, videoIdOf, buildOptions, cleanYoutubeTitle, fmtSize, qualityTag, MP3_KEY };
+  module.exports = { YT_ITAGS, parseStream, videoIdOf, buildOptions, markOtherFormats, cleanYoutubeTitle, fmtSize, qualityTag, MP3_KEY };
 }
