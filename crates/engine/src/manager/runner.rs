@@ -540,7 +540,8 @@ impl Manager {
             crate::tools::restore_ffmpeg(&self.client()).await;
             progress.set_step(Some(Step::ToMp4));
             let (p2, c2) = (progress.clone(), cancel.clone());
-            let r = tokio::task::spawn_blocking(move || mux::ts_to_mp4(&input, &t2, &|f| p2.step_at(f), Some(&c2))).await;
+            let chapters = rec.chapters.clone();
+            let r = tokio::task::spawn_blocking(move || mux::ts_to_mp4_with_chapters(&input, &t2, &chapters, &|f| p2.step_at(f), Some(&c2))).await;
             if cancel.is_cancelled() {
                 progress.set_step(None);
                 return Err(Cancelled.into());
@@ -554,6 +555,33 @@ impl Manager {
             } else {
                 let _ = std::fs::remove_file(&tmp);
             }
+        }
+        if rec.kind == DownloadKind::Http
+            && !rec.chapters.is_empty()
+            && rec.source_key.as_deref() != Some(ytdlp::MP3_KEY)
+            && matches!(filename::extension(&rec.file_name).as_str(), "mp4" | "mkv" | "webm" | "mov" | "m4v")
+            && mux::find_ffmpeg().is_some()
+        {
+            // single-file video with chapter markers: copy-remux chapters in
+            // without re-encoding; failure is non-fatal so the download stays
+            progress.assembling.store(true, Ordering::Relaxed);
+            let (input, tmp) = (part.clone(), part.with_extension("chtmp"));
+            let (t2, name, chapters) = (tmp.clone(), rec.file_name.clone(), rec.chapters.clone());
+            progress.set_step(Some(Step::Join));
+            let (p2, c2) = (progress.clone(), cancel.clone());
+            let r = tokio::task::spawn_blocking(move || mux::embed_chapters(&input, &t2, &name, &chapters, &|f| p2.step_at(f), Some(&c2))).await;
+            if cancel.is_cancelled() {
+                progress.set_step(None);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(Cancelled.into());
+            }
+            let made = r.map(|r| r.is_ok()).unwrap_or(false) && std::fs::metadata(&tmp).map(|m| m.len() > 0).unwrap_or(false);
+            if made {
+                let _ = std::fs::rename(&tmp, &part);
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            progress.set_step(None);
         }
         self.finish_file(id, &rec, &progress, &cancel, checksum_verified).await
     }
@@ -699,6 +727,7 @@ impl Manager {
         rec.kind = if opt.audio_url.is_some() { DownloadKind::Dash } else { DownloadKind::Http };
         rec.source_page = Some(page.clone());
         rec.source_key = Some(opt.key.clone());
+        rec.chapters = info.chapters.clone();
         ytdlp::apply_headers(&mut rec.headers, &opt.headers);
         // The name shown in the playlist window stays (it is in the user's
         // language); only a list that gave no name takes the video's own
@@ -720,6 +749,7 @@ impl Manager {
             x.kind = r.kind;
             x.source_page = r.source_page;
             x.source_key = r.source_key;
+            x.chapters = r.chapters;
             x.headers = r.headers;
             x.file_name = r.file_name;
             x.category = r.category;
@@ -901,7 +931,8 @@ impl Manager {
         crate::tools::restore_ffmpeg(&self.client()).await;
         progress.set_step(Some(Step::Join));
         let (p2, c2) = (progress.clone(), cancel.clone());
-        let joined = tokio::task::spawn_blocking(move || mux::merge(&video, &audio, &output, &name, &|f| p2.step_at(f), Some(&c2))).await?;
+        let chapters = rec.chapters.clone();
+        let joined = tokio::task::spawn_blocking(move || mux::merge_with_chapters(&video, &audio, &output, &name, &chapters, &|f| p2.step_at(f), Some(&c2))).await?;
         if joined.is_err() {
             progress.set_step(None);
         }

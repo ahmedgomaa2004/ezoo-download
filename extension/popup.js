@@ -209,7 +209,7 @@ async function init() {
       row.append(info, btn);
       box.appendChild(row);
     }
-    items.forEach((m) => {
+    const renderRow = (target, m) => {
       const row = document.createElement("div");
       row.className = "media";
       const info = document.createElement("div");
@@ -257,8 +257,30 @@ async function init() {
         );
       });
       row.append(info, btn);
-      box.appendChild(row);
-    });
+      target.appendChild(row);
+    };
+    const primary = items.filter((m) => !m.other);
+    const others = items.filter((m) => m.other);
+    primary.forEach((m) => renderRow(box, m));
+    if (others.length) {
+      let expanded = false;
+      const more = document.createElement("div");
+      more.hidden = true;
+      const toggle = document.createElement("button");
+      toggle.className = "act";
+      toggle.type = "button";
+      const label = () => `${expanded ? "▾" : "▸"} Other formats (${others.length})`;
+      toggle.textContent = label();
+      toggle.setAttribute("aria-expanded", "false");
+      toggle.addEventListener("click", () => {
+        expanded = !expanded;
+        more.hidden = !expanded;
+        toggle.textContent = label();
+        toggle.setAttribute("aria-expanded", String(expanded));
+      });
+      others.forEach((m) => renderRow(more, m));
+      box.append(toggle, more);
+    }
   });
 }
 

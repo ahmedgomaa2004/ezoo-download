@@ -550,6 +550,7 @@ pub(crate) fn open_add_dialog(ctx: &Ctx, url: String, headers: RequestHeaders, n
             source_page: st.extra.source_page.clone(),
             source_key: st.extra.source_key.clone(),
             subs: st.extra.subs.clone(),
+            chapters: st.extra.chapters.clone(),
             early: true,
             start: true,
             ..Default::default()
@@ -789,6 +790,7 @@ fn confirm_add(ui: &Ui, start: bool, there: Option<FileThere>) {
             source_page: extra.source_page,
             source_key: extra.source_key,
             subs: extra.subs,
+            chapters: extra.chapters,
             queue,
             description: (!description.is_empty()).then_some(description),
             pick_quality: None,

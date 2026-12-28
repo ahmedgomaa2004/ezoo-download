@@ -221,6 +221,55 @@ impl ProbeResult {
     }
 }
 
+/// One chapter marker of a video (e.g. YouTube chapters).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Chapter {
+    pub title: String,
+    pub start_secs: f64,
+    pub end_secs: f64,
+}
+
+/// Keep valid, bounded chapter entries (clean titles, valid time ranges).
+pub fn sanitize_chapters(chapters: Vec<Chapter>) -> Vec<Chapter> {
+    const MAX_CHAPTERS: usize = 500;
+    const MAX_TITLE_CHARS: usize = 256;
+    const MAX_TIME_SECS: f64 = 7.0 * 24.0 * 3600.0;
+    let mut out = Vec::new();
+    for c in chapters {
+        if out.len() >= MAX_CHAPTERS {
+            break;
+        }
+        if !c.start_secs.is_finite()
+            || !c.end_secs.is_finite()
+            || c.start_secs < 0.0
+            || c.end_secs <= c.start_secs
+            || c.end_secs > MAX_TIME_SECS
+        {
+            continue;
+        }
+        let cleaned: String = c
+            .title
+            .chars()
+            .map(|ch| if ch.is_whitespace() { ' ' } else { ch })
+            .filter(|ch| !ch.is_control())
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let title: String = cleaned.chars().take(MAX_TITLE_CHARS).collect();
+        if title.is_empty() {
+            continue;
+        }
+        out.push(Chapter {
+            title,
+            start_secs: c.start_secs,
+            end_secs: c.end_secs,
+        });
+    }
+    out
+}
+
 /// A request to add a download.
 #[derive(Debug, Clone, Default)]
 pub struct NewDownload {
@@ -262,6 +311,8 @@ pub struct NewDownload {
     /// subtitles to fetch next to the video once it is done:
     /// "srt:ar,en-orig" (the format, then yt-dlp's names of the languages)
     pub subs: Option<String>,
+    /// chapter markers to embed when muxing/finalizing (e.g. YouTube chapters)
+    pub chapters: Vec<Chapter>,
 }
 
 /// Persisted state of one download.
@@ -377,6 +428,9 @@ pub struct DownloadRecord {
     /// when it is done (instead of Options > Downloads' languages)
     #[serde(default)]
     pub subs: Option<String>,
+    /// chapter markers to embed when muxing/finalizing
+    #[serde(default)]
+    pub chapters: Vec<Chapter>,
 }
 
 impl DownloadRecord {

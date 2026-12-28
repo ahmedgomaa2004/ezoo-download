@@ -64,7 +64,7 @@ mkdir -p "$WORK/ff" && cd "$WORK/ff"
   --enable-static --disable-shared --enable-version3 \
   --enable-libmp3lame --enable-libopenh264 \
   --enable-network --enable-protocol=file,subfile,pipe,http,tcp \
-  --enable-demuxer=mov,matroska,mpegts,aac,mp3,ogg,flac,wav,ac3,eac3,webvtt,srt \
+  --enable-demuxer=mov,matroska,mpegts,aac,mp3,ogg,flac,wav,ac3,eac3,webvtt,srt,ffmetadata \
   --enable-muxer=mp4,ipod,mov,matroska,webm,mp3,mpegts,adts,ogg,opus \
   --enable-decoder=aac,aac_latm,opus,vorbis,mp3,mp3float,flac,ac3,eac3,pcm_s16le,pcm_s24le,pcm_f32le,alac,h264,hevc,vp8,vp9,mpeg4 \
   --enable-encoder=libmp3lame,libopenh264,aac \

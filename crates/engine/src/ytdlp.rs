@@ -7,7 +7,7 @@
 //! still runs through our multi-connection engine.
 
 use crate::filename;
-use crate::model::RequestHeaders;
+use crate::model::{sanitize_chapters, Chapter, RequestHeaders};
 use crate::mux::{find_tool, hide_window};
 use anyhow::{anyhow, bail, Context};
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,26 @@ pub struct YtInfo {
     pub options: Vec<YtOption>,
     /// the video's subtitles, by language
     pub subtitles: Vec<SubTrack>,
+    /// chapter markers reported by yt-dlp (empty when none)
+    #[serde(default)]
+    pub chapters: Vec<Chapter>,
+}
+
+/// Parse and sanitize `info["chapters"]` from yt-dlp's JSON output.
+fn parse_chapters(info: &Value) -> Vec<Chapter> {
+    let Some(arr) = info["chapters"].as_array() else {
+        return Vec::new();
+    };
+    let parsed = arr
+        .iter()
+        .filter_map(|c| {
+            let start_secs = c["start_time"].as_f64()?;
+            let end_secs = c["end_time"].as_f64()?;
+            let title = c["title"].as_str()?.to_string();
+            Some(Chapter { title, start_secs, end_secs })
+        })
+        .collect();
+    sanitize_chapters(parsed)
 }
 
 /// One language of a video's subtitles.
@@ -687,7 +707,8 @@ pub fn build_options(full: &Value) -> YtInfo {
         }
     }
     let subtitles = subtitle_tracks(info);
-    YtInfo { title, site, options, subtitles }
+    let chapters = parse_chapters(info);
+    YtInfo { title, site, options, subtitles, chapters }
 }
 
 /// Use the headers yt-dlp asked for when downloading the links.
@@ -1073,7 +1094,7 @@ fn resolve_now(page_url: &str, cookies: Option<&[BrowserCookie]>, referer: Optio
     });
     let mut info = match (found, &drive) {
         (Ok(json), _) => build_options(&json),
-        (Err(_), Some(_)) => YtInfo { title: String::new(), site: "Google Drive".into(), options: Vec::new(), subtitles: Vec::new() },
+        (Err(_), Some(_)) => YtInfo { title: String::new(), site: "Google Drive".into(), options: Vec::new(), subtitles: Vec::new(), chapters: Vec::new() },
         (Err(e), None) => return Err(e),
     };
     if let Some(id) = drive {
@@ -1526,7 +1547,7 @@ mod tests {
         assert_eq!(drive_file_id("https://drive.google.com/open?id=1aLKUiTGVrngA6Mez").as_deref(), Some("1aLKUiTGVrngA6Mez"));
         assert_eq!(drive_file_id("https://drive.google.com/drive/my-drive"), None);
         assert_eq!(drive_file_id("https://example.com/file/d/1aLKUiTGVrngA6MeznJ/view"), None);
-        let o = drive_original("1aLKUiTGVrngA6Mez", &YtInfo { title: String::new(), site: String::new(), options: Vec::new(), subtitles: Vec::new() });
+        let o = drive_original("1aLKUiTGVrngA6Mez", &YtInfo { title: String::new(), site: String::new(), options: Vec::new(), subtitles: Vec::new(), chapters: Vec::new() });
         assert!(o.video_url.starts_with("https://drive.usercontent.google.com/download?id=1aLKUiTGVrngA6Mez"));
     }
 
@@ -1702,5 +1723,37 @@ mod tests {
             super::vtt_to_srt(vtt),
             "1\n00:00:01,000 --> 00:00:03,500\nhello there\n\n2\n00:00:03,500 --> 00:00:05,000\nsecond line\n\n"
         );
+    }
+
+    #[test]
+    fn chapters_are_parsed_and_sanitized() {
+        let info = json!({
+            "title": "Demo",
+            "chapters": [
+                {"start_time": 0.0, "end_time": 42.5, "title": "  Intro\t\nline  "},
+                {"start_time": 42.5, "end_time": 42.5, "title": "Zero length"},
+                {"start_time": -5.0, "end_time": 10.0, "title": "Negative start"},
+                {"start_time": 10.0, "end_time": 5.0, "title": "Reversed"},
+                {"start_time": 42.5, "end_time": 90.0, "title": "   \x07  "},
+                {"start_time": "bad", "end_time": 100.0, "title": "Bad start"},
+                {"start_time": 42.5, "end_time": 120.0, "title": "Main = Part #1; \\done"}
+            ]
+        });
+        let ch = super::parse_chapters(&info);
+        assert_eq!(ch.len(), 2, "{ch:?}");
+        assert_eq!(ch[0].title, "Intro line");
+        assert_eq!(ch[0].start_secs, 0.0);
+        assert_eq!(ch[0].end_secs, 42.5);
+        assert_eq!(ch[1].title, "Main = Part #1; \\done");
+        assert_eq!(ch[1].start_secs, 42.5);
+        assert_eq!(ch[1].end_secs, 120.0);
+
+        let full = build_options(&json!({
+            "title": "Demo",
+            "formats": [{"url": "https://x/v.mp4", "ext": "mp4", "protocol": "https", "height": 720}],
+            "chapters": [{"start_time": 0.0, "end_time": 15.0, "title": "Start"}]
+        }));
+        assert_eq!(full.chapters.len(), 1);
+        assert_eq!(full.chapters[0].title, "Start");
     }
 }
