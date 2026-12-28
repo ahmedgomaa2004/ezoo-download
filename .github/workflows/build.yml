@@ -231,6 +231,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "background.sim.js failed (exit $LASTEXITCODE)" }
           node extension/test/helper.sim.js
           if ($LASTEXITCODE -ne 0) { throw "helper.sim.js failed (exit $LASTEXITCODE)" }
+          node extension/test/content.sim.js
+          if ($LASTEXITCODE -ne 0) { throw "content.sim.js failed (exit $LASTEXITCODE)" }
       - name: Run engine tests
         shell: pwsh
         run: |

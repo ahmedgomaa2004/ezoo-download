@@ -8,6 +8,76 @@
   const TOP = window.top === window;
 
   let items = [];
+  let linkRules = null;
+  // After the add-in reloads or updates, scripts in already-open tabs lose
+  // their bridge to the background worker (chrome.runtime.id becomes
+  // undefined or chrome.runtime.sendMessage throws synchronously). Stop
+  // background timers and avoid throwing uncaught errors.
+  let contextLost = false;
+  const timers = [];
+  function addTimer(fn, ms) {
+    const id = setInterval(fn, ms);
+    timers.push(id);
+    return id;
+  }
+  function contextAlive() {
+    if (contextLost) return false;
+    try {
+      return typeof chrome !== "undefined" && !!(chrome.runtime && chrome.runtime.id);
+    } catch (_) {
+      return false;
+    }
+  }
+  function onContextLost() {
+    if (contextLost) return;
+    contextLost = true;
+    linkRules = null;
+    while (timers.length) clearInterval(timers.pop());
+  }
+  function runtimeLastError() {
+    try {
+      return chrome.runtime && chrome.runtime.lastError;
+    } catch (_) {
+      onContextLost();
+      return { message: "Extension context invalidated" };
+    }
+  }
+  function sendMessage(msg, cb, onLost) {
+    if (!contextAlive()) {
+      onContextLost();
+      if (onLost) onLost();
+      return false;
+    }
+    try {
+      if (cb) {
+        chrome.runtime.sendMessage(msg, (res) => {
+          const err = runtimeLastError();
+          if (err && /context invalidated/i.test(err.message || "")) {
+            onContextLost();
+            if (onLost) onLost();
+            return;
+          }
+          cb(res, err);
+        });
+      } else {
+        const p = chrome.runtime.sendMessage(msg);
+        if (p && typeof p.catch === "function") p.catch(() => {});
+      }
+      return true;
+    } catch (_) {
+      onContextLost();
+      if (onLost) onLost();
+      return false;
+    }
+  }
+  function storageSet(obj) {
+    if (!contextAlive()) return;
+    try {
+      chrome.storage.local.set(obj);
+    } catch (_) {
+      onContextLost();
+    }
+  }
   // Options > File Types > "Download panel for web players"
   let panel = { enabled: true, skipSites: [] };
   const hostMatches = (host, p) => {
@@ -53,7 +123,7 @@
         all[SITE] = p;
         const sites = Object.keys(all);
         for (const s of sites.slice(0, Math.max(0, sites.length - 200))) delete all[s];
-        chrome.storage.local.set({ buttonPlaces: all });
+        storageSet({ buttonPlaces: all });
       });
     } catch (_) {
       /* not kept: it stays there on this page */
@@ -66,7 +136,7 @@
       chrome.storage.local.get({ noButtonSites: [] }, (o) => {
         const list = ((o && o.noButtonSites) || []).filter((h) => h !== SITE);
         list.push(SITE);
-        chrome.storage.local.set({ noButtonSites: list.slice(-500) });
+        storageSet({ noButtonSites: list.slice(-500) });
       });
     } catch (_) {
       /* only for this page then */
@@ -252,7 +322,7 @@
     if (page !== lastPage || (!TOP && !lastPage)) {
       if (!TOP && lastPage === "frame:" + page) return;
       lastPage = TOP ? page : "frame:" + page;
-      chrome.runtime.sendMessage({ type: "swiftget-video-seen", page, frame: !TOP, feed: TOP && !page && inFeed() }).catch?.(() => {});
+      sendMessage({ type: "swiftget-video-seen", page, frame: !TOP, feed: TOP && !page && inFeed() });
     }
   }
 
@@ -299,7 +369,7 @@
       if (!ch.enabled) return;
       switchedOn = ch.enabled.newValue !== false;
       if (!switchedOn) removeAll();
-      else chrome.runtime.sendMessage({ type: "swiftget-media-request" }, (res) => !chrome.runtime.lastError && update(res));
+      else sendMessage({ type: "swiftget-media-request" }, (res, err) => !err && update(res));
     });
   } catch (_) {
     // storage not reachable (add-in reloading): stays on
@@ -676,7 +746,7 @@
     const asked = videoKey(b.video);
     b.asked = asked;
     renderOne(b, "Looking for the video qualities…");
-    chrome.runtime.sendMessage(
+    sendMessage(
       // its own post / video link, or its own file; the page only when
       // neither is there
       {
@@ -688,9 +758,9 @@
         src: directSrc(b.video),
         frame: !TOP,
       },
-      (res) => {
+      (res, err) => {
         b.loading = false;
-        if (chrome.runtime.lastError || !res) return notRunning(b, () => lookUp(b, stream));
+        if (err || !res) return notRunning(b, () => lookUp(b, stream));
         if (res.error) {
           if (/not running/i.test(res.error)) return notRunning(b, () => lookUp(b, stream));
           return renderOne(b, res.error, true);
@@ -703,8 +773,19 @@
         b.own = res.items || [];
         b.ownFor = asked;
         renderOne(b);
-      }
+      },
+      () => contextInvalidatedNote(b)
     );
+  }
+
+  function contextInvalidatedNote(b) {
+    b.loading = false;
+    b.subBusy = false;
+    b.open = true;
+    renderOne(b, "Ezoo Download was updated or reloaded. Refresh this page to use the button.", true, {
+      text: "Refresh page",
+      run: () => location.reload(),
+    });
   }
 
   function clicked(b) {
@@ -732,16 +813,23 @@
         let tries = 0;
         const wait = setInterval(() => {
           tries++;
-          chrome.runtime.sendMessage({ type: "swiftget-status" }, (res) => {
-            if (chrome.runtime.lastError) return;
-            if (res && res.ok) {
+          sendMessage(
+            { type: "swiftget-status" },
+            (res, err) => {
+              if (err) return;
+              if (res && res.ok) {
+                clearInterval(wait);
+                retry();
+              } else if (tries >= 25) {
+                clearInterval(wait);
+                renderOne(b, "Ezoo Download did not start. Open it from the Start menu and try again.", true);
+              }
+            },
+            () => {
               clearInterval(wait);
-              retry();
-            } else if (tries >= 25) {
-              clearInterval(wait);
-              renderOne(b, "Ezoo Download did not start. Open it from the Start menu and try again.", true);
+              contextInvalidatedNote(b);
             }
-          });
+          );
         }, 1000);
       },
     });
@@ -793,10 +881,14 @@
   }
 
   function sendPlaylist(b) {
-    chrome.runtime.sendMessage({ type: "swiftget-playlist", url: location.href }, (res) => {
-      if (chrome.runtime.lastError || !res || !res.ok) return notRunning(b, () => sendPlaylist(b));
-      flashOne(b, "The playlist is open in Ezoo Download ✔", false);
-    });
+    sendMessage(
+      { type: "swiftget-playlist", url: location.href },
+      (res, err) => {
+        if (err || !res || !res.ok) return notRunning(b, () => sendPlaylist(b));
+        flashOne(b, "The playlist is open in Ezoo Download ✔", false);
+      },
+      () => contextInvalidatedNote(b)
+    );
   }
 
   // the list may open up or down: decided again after every change of it
@@ -1032,16 +1124,17 @@
       b.subBusy = true;
       go.textContent = pick.size > 3 ? "Getting the subtitles… (a pause between languages, so YouTube doesn't refuse)" : "Getting the subtitles…";
       go.classList.add("off");
-      chrome.runtime.sendMessage(
+      sendMessage(
         { type: "swiftget-subtitles", page: yt.source, langs: [...pick], format: b.subFmt === "vtt" ? "vtt" : "srt", title: yt.title || cleanTitle() },
-        (res) => {
+        (res, err) => {
           b.subBusy = false;
-          if (chrome.runtime.lastError || !res) return notRunning(b, run);
+          if (err || !res) return notRunning(b, run);
           if (!res.ok) return flashOne(b, res.error || "No subtitles were found.", true);
           const saved = `${res.count} subtitle file${res.count > 1 ? "s" : ""} saved in the video folder ✔`;
           // some languages refused for now (the site wants a pause)
           flashOne(b, res.note ? `${saved} ${res.note}` : saved, !!res.note);
-        }
+        },
+        () => contextInvalidatedNote(b)
       );
     };
     go.addEventListener("click", run);
@@ -1203,15 +1296,16 @@
     const clip = { start: c.from, end: dur ? Math.min(c.to, dur) : c.to, exact: !!c.exact };
     const fileName = `${cleanTitle()}.${m.ext || "mp4"}`;
     stopPart(b);
-    chrome.runtime.sendMessage(
+    sendMessage(
       { type: "swiftget-download", item: m, title: document.title, fileName, referrer: location.href, clip, part: true },
-      (res) => {
-        if (chrome.runtime.lastError || !res || !res.ok) notRunning(b, () => downloadPart(b, m));
+      (res, err) => {
+        if (err || !res || !res.ok) notRunning(b, () => downloadPart(b, m));
         else {
           b.clipMode = false;
           flashOne(b, `The part ${clock(clip.start)} → ${clock(clip.end)} was sent to Ezoo Download ✔`, false);
         }
-      }
+      },
+      () => contextInvalidatedNote(b)
     );
   }
 
@@ -1377,12 +1471,13 @@
     // a stream whose qualities are not known yet: ask the app for them
     if (m.resolve) return lookUp(b, m.resolve);
     const fileName = `${cleanTitle()}.${m.ext || "mp4"}`;
-    chrome.runtime.sendMessage(
+    sendMessage(
       { type: "swiftget-download", item: m, title: document.title, fileName, referrer: location.href, subs: subs || null },
-      (res) => {
-        if (chrome.runtime.lastError || !res || !res.ok) notRunning(b, () => download(b, m, subs));
+      (res, err) => {
+        if (err || !res || !res.ok) notRunning(b, () => download(b, m, subs));
         else flashOne(b, subs ? "Sent to Ezoo Download with its subtitles ✔" : "Sent to Ezoo Download ✔", false);
-      }
+      },
+      () => contextInvalidatedNote(b)
     );
   }
 
@@ -1407,13 +1502,12 @@
     new RegExp(
       "^" + String(pattern).toLowerCase().replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$"
     ).test(String(text).toLowerCase());
-  let linkRules = null;
   const refreshLinkRules = () =>
-    chrome.runtime.sendMessage({ type: "swiftget-link-rules" }, (res) => {
-      linkRules = chrome.runtime.lastError ? null : res || null;
+    sendMessage({ type: "swiftget-link-rules" }, (res, err) => {
+      linkRules = err ? null : res || null;
     });
   refreshLinkRules();
-  setInterval(refreshLinkRules, 60000);
+  addTimer(refreshLinkRules, 60000);
   // shown by the browser itself, not downloaded: never taken from a click
   // pages and pictures open in the browser; a PDF too, unless PDF is one of
   // the file types the app takes (then a click on its link goes to the app:
@@ -1459,20 +1553,25 @@
       const a = e.composedPath ? e.composedPath().find((n) => n && n.tagName === "A" && n.href) : null;
       if (!a || a.dataset.ezooPass) return;
       const href = String(a.href);
-      if (!wantedLink(e, href)) return;
+      if (!contextAlive() || !wantedLink(e, href)) return;
       e.preventDefault();
-      chrome.runtime.sendMessage({ type: "swiftget-link", url: href }, (res) => {
-        // not taken (the app is closed, the user chose the browser): the browser's way
-        if (chrome.runtime.lastError || !res || !res.ok) {
-          const tmp = document.createElement("a");
-          tmp.href = href;
-          if (a.hasAttribute("download")) tmp.setAttribute("download", a.getAttribute("download") || "");
-          tmp.dataset.ezooPass = "1";
-          document.documentElement.appendChild(tmp);
-          tmp.click();
-          tmp.remove();
-        }
-      });
+      const fallback = () => {
+        const tmp = document.createElement("a");
+        tmp.href = href;
+        if (a.hasAttribute("download")) tmp.setAttribute("download", a.getAttribute("download") || "");
+        tmp.dataset.ezooPass = "1";
+        document.documentElement.appendChild(tmp);
+        tmp.click();
+        tmp.remove();
+      };
+      sendMessage(
+        { type: "swiftget-link", url: href },
+        (res, err) => {
+          // not taken (the app is closed, the user chose the browser): the browser's way
+          if (err || !res || !res.ok) fallback();
+        },
+        fallback
+      );
     },
     false
   );
@@ -1481,16 +1580,22 @@
   addEventListener(
     "click",
     (e) => {
-      if (e.button !== 0 || e.altKey || e.defaultPrevented || !switchedOn) return;
+      if (e.button !== 0 || e.altKey || e.defaultPrevented || !switchedOn || !contextAlive()) return;
       const a = e.composedPath ? e.composedPath().find((n) => n && n.tagName === "A" && n.href) : null;
       const href = a ? String(a.href) : "";
       if (!/^magnet:\?/i.test(href) || !/xt=urn:bt[im]h:/i.test(href)) return;
       e.preventDefault();
       e.stopPropagation();
-      chrome.runtime.sendMessage({ type: "swiftget-magnet", url: href }, (res) => {
-        // not taken (the app is closed, or sending is off): the browser's way
-        if (chrome.runtime.lastError || !res || !res.ok) location.href = href;
-      });
+      sendMessage(
+        { type: "swiftget-magnet", url: href },
+        (res, err) => {
+          // not taken (the app is closed, or sending is off): the browser's way
+          if (err || !res || !res.ok) location.href = href;
+        },
+        () => {
+          location.href = href;
+        }
+      );
     },
     true
   );
@@ -1574,29 +1679,35 @@
     return { page: location.href, links: out };
   }
 
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-    if (msg.type === "swiftget-media") update(msg.items);
-    if (msg.type === "swiftget-collect-links") {
-      if (!TOP) return false; // the page itself answers
-      sendResponse(collectLinks(!!msg.selection));
-      return true;
+  if (contextAlive()) {
+    try {
+      chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+        if (msg.type === "swiftget-media") update(msg.items);
+        if (msg.type === "swiftget-collect-links") {
+          if (!TOP) return false; // the page itself answers
+          sendResponse(collectLinks(!!msg.selection));
+          return true;
+        }
+        if (msg.type === "swiftget-open-panel") {
+          const v = biggestVideo();
+          if (!v) return false;
+          let b = bubbles.get(v);
+          if (!b) b = makeBubble(v);
+          b.dismissed = false;
+          layer().appendChild(b.host);
+          b.open = true;
+          if (!itemsOf(b).length) lookUp(b);
+          else renderOne(b);
+          placeOne(b);
+        }
+        return false;
+      });
+    } catch (_) {
+      onContextLost();
     }
-    if (msg.type === "swiftget-open-panel") {
-      const v = biggestVideo();
-      if (!v) return false;
-      let b = bubbles.get(v);
-      if (!b) b = makeBubble(v);
-      b.dismissed = false;
-      layer().appendChild(b.host);
-      b.open = true;
-      if (!itemsOf(b).length) lookUp(b);
-      else renderOne(b);
-      placeOne(b);
-    }
-    return false;
-  });
-  chrome.runtime.sendMessage({ type: "swiftget-config" }, (res) => {
-    if (!chrome.runtime.lastError && res) {
+  }
+  sendMessage({ type: "swiftget-config" }, (res, err) => {
+    if (!err && res) {
       panel = res;
       if (!panelAllowed()) {
         for (const b of bubbles.values()) b.host.remove();
@@ -1609,20 +1720,20 @@
     addEventListener(
       "mousedown",
       (e) => {
-        chrome.runtime.sendMessage({ type: "swiftget-keys", alt: e.altKey, ctrl: e.ctrlKey, shift: e.shiftKey }).catch?.(() => {});
+        sendMessage({ type: "swiftget-keys", alt: e.altKey, ctrl: e.ctrlKey, shift: e.shiftKey });
       },
       true
     );
     // media detected before this script loaded
-    chrome.runtime.sendMessage({ type: "swiftget-media-request" }, (res) => {
-      if (!chrome.runtime.lastError) update(res);
+    sendMessage({ type: "swiftget-media-request" }, (res, err) => {
+      if (!err) update(res);
     });
   }
 
   addEventListener("scroll", place, { passive: true, capture: true });
   addEventListener("resize", place, { passive: true });
-  setInterval(place, 700);
-  setInterval(watchVideos, 1500);
+  addTimer(place, 700);
+  addTimer(watchVideos, 1500);
   document.addEventListener("play", () => setTimeout(() => (watchVideos(), place()), 300), true);
   addEventListener("popstate", () => setTimeout(watchVideos, 500));
 })();
