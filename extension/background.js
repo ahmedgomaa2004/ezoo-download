@@ -1339,10 +1339,18 @@ async function itemsForTab(tabId) {
     if (m.type === "HLS stream") {
       // a quality list of a stream whose qualities are listed already
       if (m.child) continue;
-      if (m.master && !m.master.separateAudio) {
-        // every quality of the stream, read from its playlist
+      if (m.master && (!m.master.separateAudio || m.master.allAudioMatched)) {
+        // every quality of the stream, read from its playlist (with estimated size when known)
         for (const v of m.master.variants) {
-          items.push({ label: `${hlsLabel(v)} · MP4 · stream`, sub: v.url, url: v.url, ext: "ts" });
+          const est = m.master.duration > 0 && v.bw > 0 ? Math.round((v.bw * m.master.duration) / 8) : 0;
+          const sub = est ? `~${fmtSize(est)} · ${v.url}` : v.url;
+          items.push({
+            label: `${hlsLabel(v)} · MP4 · stream`,
+            sub,
+            url: v.url,
+            ...(v.audioUrl ? { audioUrl: v.audioUrl } : {}),
+            ext: v.audioUrl ? "mp4" : "ts",
+          });
         }
         continue;
       }
@@ -1432,6 +1440,14 @@ async function addMedia(tabId, item) {
   if (item.type === "HLS stream") readHls(tabId, item.url).catch(() => {});
 }
 
+function parseHlsAttrs(str) {
+  const out = {};
+  const re = /([A-Z0-9-]+)=("([^"]*)"|([^,]*))/gi;
+  let m;
+  while ((m = re.exec(str))) out[m[1].toUpperCase()] = m[3] !== undefined ? m[3] : m[4];
+  return out;
+}
+
 /**
  * An HLS stream: its playlist says which qualities it has (a "master" list
  * of one list per quality). Read once, so the button shows "1080p", "720p"...
@@ -1441,8 +1457,24 @@ function parseHlsMaster(text, base) {
   if (!/#EXT-X-STREAM-INF/i.test(text)) return null;
   const lines = text.split(/\r?\n/).map((l) => l.trim());
   const variants = [];
-  // separate sound lists: a quality list alone would be without sound
-  const separateAudio = lines.some((l) => /^#EXT-X-MEDIA:.*TYPE=AUDIO.*URI=/i.test(l));
+  const audioGroups = new Map();
+  let separateAudio = false;
+  for (const l of lines) {
+    if (!/^#EXT-X-MEDIA:/i.test(l)) continue;
+    const a = parseHlsAttrs(l.slice("#EXT-X-MEDIA:".length));
+    if ((a.TYPE || "").toUpperCase() !== "AUDIO" || !a.URI) continue;
+    separateAudio = true;
+    let url = "";
+    try {
+      url = new URL(a.URI, base).toString();
+    } catch {
+      continue;
+    }
+    const gid = a["GROUP-ID"] || "";
+    const rank = ((a.DEFAULT || "").toUpperCase() === "YES" ? 2 : 0) + ((a.AUTOSELECT || "").toUpperCase() === "YES" ? 1 : 0);
+    const prev = audioGroups.get(gid);
+    if (!prev || rank > prev.rank) audioGroups.set(gid, { url, rank });
+  }
   for (let i = 0; i < lines.length; i++) {
     if (!/^#EXT-X-STREAM-INF:/i.test(lines[i])) continue;
     let uri = "";
@@ -1459,9 +1491,18 @@ function parseHlsMaster(text, base) {
     } catch {
       continue;
     }
-    const res = /RESOLUTION=(\d+)x(\d+)/i.exec(lines[i]);
-    const bw = /[^-]BANDWIDTH=(\d+)/i.exec("," + lines[i]);
-    variants.push({ url, height: res ? Number(res[2]) : 0, width: res ? Number(res[1]) : 0, bw: bw ? Number(bw[1]) : 0 });
+    const a = parseHlsAttrs(lines[i].slice("#EXT-X-STREAM-INF:".length));
+    const res = /^(\d+)x(\d+)$/i.exec(a.RESOLUTION || "");
+    const bw = Number(a["AVERAGE-BANDWIDTH"]) || Number(a.BANDWIDTH) || 0;
+    const audioGroup = a.AUDIO || "";
+    const audioEntry = audioGroup ? audioGroups.get(audioGroup) : null;
+    variants.push({
+      url,
+      height: res ? Number(res[2]) : 0,
+      width: res ? Number(res[1]) : 0,
+      bw,
+      audioUrl: audioEntry ? audioEntry.url : null,
+    });
   }
   if (!variants.length) return null;
   // one entry per quality, the best first
@@ -1473,22 +1514,43 @@ function parseHlsMaster(text, base) {
     seen.add(k);
     return true;
   });
-  return { variants: unique, separateAudio };
+  const allAudioMatched = separateAudio && unique.every((v) => !!v.audioUrl);
+  return { variants: unique, separateAudio, allAudioMatched, duration: 0 };
+}
+
+function sumExtinfDuration(text) {
+  let total = 0;
+  const re = /^#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)/gm;
+  let m;
+  while ((m = re.exec(text))) {
+    const v = Number(m[1]);
+    if (Number.isFinite(v) && v > 0 && v < 86400) total += v;
+  }
+  return Math.round(total);
 }
 
 async function readHls(tabId, url) {
-  const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), 8000);
-  let text = "";
-  try {
-    const r = await fetch(url, { credentials: "include", signal: ctl.signal });
-    if (!r.ok) return;
-    text = (await r.text()).slice(0, 512 * 1024);
-  } finally {
-    clearTimeout(timer);
-  }
+  const fetchBounded = async (target, ms) => {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), ms);
+    try {
+      const r = await fetch(target, { credentials: "include", signal: ctl.signal });
+      if (!r.ok) return "";
+      return (await r.text()).slice(0, 512 * 1024);
+    } catch {
+      return "";
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const text = await fetchBounded(url, 8000);
   if (!/^\s*#EXTM3U/.test(text)) return;
   const master = parseHlsMaster(text, url);
+  if (master && master.variants.length) {
+    // Best-effort probe of one variant playlist to estimate file size for all variants.
+    const mediaText = await fetchBounded(master.variants[0].url, 5000);
+    if (/^\s*#EXTM3U/.test(mediaText)) master.duration = sumExtinfDuration(mediaText);
+  }
   const key = `media_${tabId}`;
   const current = (await chrome.storage.session.get(key))[key] || [];
   const me = current.find((m) => m.url === url);
@@ -1497,10 +1559,17 @@ async function readHls(tabId, url) {
     me.master = master;
     // the quality lists the player opened by itself: shown under the master
     const inside = new Set(master.variants.map((v) => v.url));
+    for (const v of master.variants) if (v.audioUrl) inside.add(v.audioUrl);
     for (const m of current) if (m !== me && inside.has(m.url)) m.child = true;
   } else {
     me.media = true;
-    if (current.some((m) => m.master && m.master.variants.some((v) => v.url === url))) me.child = true;
+    if (
+      current.some(
+        (m) => m.master && m.master.variants.some((v) => v.url === url || v.audioUrl === url)
+      )
+    ) {
+      me.child = true;
+    }
   }
   await chrome.storage.session.set({ [key]: current });
   pushToTab(tabId);
@@ -1933,7 +2002,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         storeOf(sender.tab).then((store) =>
           item.yt
             ? downloadVideo(item.yt, msg.title, referrer, clip, store, typeof msg.subs === "string" ? msg.subs.slice(0, 1000) : null)
-            : sendToApp({ url: item.url, referrer, fileName: msg.fileName, clip, store })
+            : sendToApp({ url: item.url, audioUrl: item.audioUrl || null, referrer, fileName: msg.fileName, clip, store })
         ),
         sendResponse
       );

@@ -44,6 +44,21 @@ const fetch = async (url, opts = {}) => {
   if (url.includes("/pl/master")) {
     return { ok: true, status: 200, text: async () => "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\n360/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n1080/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720\nhttps://cdn2.example/720/index.m3u8\n" };
   }
+  if (url.includes("/sep/master.m3u8")) {
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        "#EXTM3U\n" +
+        "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a1\",NAME=\"English\",AUTOSELECT=YES,URI=\"audio/en.m3u8\"\n" +
+        "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a1\",NAME=\"Arabic\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio/ar.m3u8\"\n" +
+        "#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,AUDIO=\"a1\"\n1080/v.m3u8\n" +
+        "#EXT-X-STREAM-INF:BANDWIDTH=1600000,RESOLUTION=1280x720,AUDIO=\"a1\"\n720/v.m3u8\n",
+    };
+  }
+  if (url.includes("/sep/") && url.endsWith(".m3u8")) {
+    return { ok: true, status: 200, text: async () => "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\ns1.ts\n#EXTINF:10,\ns2.ts\n#EXT-X-ENDLIST\n" };
+  }
   if (url.includes("/pl/") && url.endsWith("index.m3u8")) {
     return { ok: true, status: 200, text: async () => "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\na.ts\n" };
   }
@@ -294,11 +309,34 @@ const tick = () => new Promise((r) => setTimeout(r, 20));
     assert.strictEqual(JSON.stringify(labels), JSON.stringify(["1080p · MP4 · stream", "720p · MP4 · stream", "360p · MP4 · stream"]));
     assert.strictEqual(items[0].url, "https://cdn.example/pl/1080/index.m3u8");
     assert.strictEqual(items[1].url, "https://cdn2.example/720/index.m3u8");
+    assert(items[0].sub.startsWith("~3.6 MB · "), "estimated size shown from #EXTINF duration: " + items[0].sub);
     // the button of that player: the page is nothing the app knows -> its streams
     const res = await new Promise((r) =>
       listeners.msg({ type: "swiftget-resolve-video", page: "", src: "", frame: false }, { tab: { id: 41, url: "https://unsupported.example/watch" } }, r));
     assert(res.items && res.items.length === 3, "the streams instead of an error: " + JSON.stringify(res));
     console.log("HLS qualities:", labels.join(" | "));
+  }
+  // separate-audio HLS master.m3u8: lists every quality with matched default audioUrl and forwards audioUrl on click
+  {
+    const hdr = [{ name: "Content-Type", value: "application/vnd.apple.mpegurl" }];
+    listeners.headers({ tabId: 42, url: "https://cdn.example/sep/master.m3u8", statusCode: 200, responseHeaders: hdr });
+    for (let i = 0; i < 6; i++) await tick();
+    listeners.headers({ tabId: 42, url: "https://cdn.example/sep/audio/ar.m3u8", statusCode: 200, responseHeaders: hdr });
+    for (let i = 0; i < 4; i++) await tick();
+    const items = await new Promise((r) => listeners.msg({ type: "swiftget-get-media", tabId: 42 }, {}, r));
+    assert.strictEqual(JSON.stringify(items.map((i) => i.label)), JSON.stringify(["1080p · MP4 · stream", "720p · MP4 · stream"]));
+    assert.strictEqual(items[1].url, "https://cdn.example/sep/720/v.m3u8");
+    assert.strictEqual(items[1].audioUrl, "https://cdn.example/sep/audio/ar.m3u8");
+    assert.strictEqual(items[1].ext, "mp4");
+    assert(items[1].sub.startsWith("~3.8 MB · "), "estimated size for 20s @ 1.6Mbps: " + items[1].sub);
+    const before = sent.length;
+    const dlRes = await new Promise((r) =>
+      listeners.msg({ type: "swiftget-download", item: items[1], title: "Episode 1", fileName: "Episode 1.mp4" }, { tab: { id: 42, url: "https://site.example/ep1" } }, r));
+    assert.strictEqual(dlRes.ok, true);
+    assert.strictEqual(sent.length, before + 1);
+    assert.strictEqual(sent[before].url, "https://cdn.example/sep/720/v.m3u8");
+    assert.strictEqual(sent[before].audioUrl, "https://cdn.example/sep/audio/ar.m3u8");
+    console.log("HLS separate audio: qualities listed with estimated size and audioUrl forwarded");
   }
   console.log("background simulation: all checks passed");
 })().catch((e) => { console.error(e); process.exit(1); });

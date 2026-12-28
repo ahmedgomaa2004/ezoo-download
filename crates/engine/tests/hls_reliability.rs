@@ -22,6 +22,8 @@ use tokio_util::sync::CancellationToken;
 struct HlsReq {
     path: String,
     range: Option<(usize, Option<usize>)>,
+    referer: Option<String>,
+    cookie: Option<String>,
 }
 
 enum HlsResp {
@@ -56,7 +58,11 @@ impl HlsResp {
 }
 
 async fn serve_hls(handler: Arc<dyn Fn(&HlsReq) -> HlsResp + Send + Sync>) -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    serve_hls_on("127.0.0.1", handler).await
+}
+
+async fn serve_hls_on(ip: &str, handler: Arc<dyn Fn(&HlsReq) -> HlsResp + Send + Sync>) -> u16 {
+    let listener = TcpListener::bind(format!("{ip}:0")).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         while let Ok((sock, _)) = listener.accept().await {
@@ -79,6 +85,12 @@ async fn serve_hls(handler: Arc<dyn Fn(&HlsReq) -> HlsResp + Send + Sync>) -> u1
                     if let Some(v) = line.trim_end().to_ascii_lowercase().strip_prefix("range: bytes=") {
                         if let Some((a, b)) = v.split_once('-') {
                             req.range = a.parse().ok().map(|a| (a, b.parse().ok()));
+                        }
+                    } else if let Some((k, v)) = line.trim_end().split_once(':') {
+                        if k.eq_ignore_ascii_case("referer") {
+                            req.referer = Some(v.trim().to_string());
+                        } else if k.eq_ignore_ascii_case("cookie") {
+                            req.cookie = Some(v.trim().to_string());
                         }
                     }
                 }
@@ -781,4 +793,353 @@ async fn hls_resume_invalidates_rotated_key_and_init_map_bytes() {
     assert_eq!(std::fs::read(&out_v3).unwrap(), expected_v3);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn hls_resolve_master_extracts_qualities_estimated_sizes_and_audio_tracks() {
+    let seen_referer = Arc::new(Mutex::new(None::<String>));
+    let seen_cookie = Arc::new(Mutex::new(None::<String>));
+    let sr = seen_referer.clone();
+    let sc = seen_cookie.clone();
+    let port = serve_hls(Arc::new(move |req| match req.path.as_str() {
+        "/movie/master.m3u8" => {
+            *sr.lock().unwrap() = req.referer.clone();
+            *sc.lock().unwrap() = req.cookie.clone();
+            let master = concat!(
+                "#EXTM3U\n",
+                "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a1\",NAME=\"English\",AUTOSELECT=YES,URI=\"audio/en.m3u8\"\n",
+                "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a1\",NAME=\"Arabic\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio/ar.m3u8\"\n",
+                "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS=\"avc1.4d401e\",AUDIO=\"a1\"\n360/index.m3u8\n",
+                "#EXT-X-STREAM-INF:BANDWIDTH=4800000,AVERAGE-BANDWIDTH=4000000,RESOLUTION=1920x1080,FRAME-RATE=60.0,CODECS=\"avc1.64002a\",AUDIO=\"a1\"\n1080/index.m3u8\n",
+                "#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,CODECS=\"avc1.64001f\",AUDIO=\"a1\"\n720/index.m3u8\n",
+            );
+            HlsResp::ok(master.as_bytes().to_vec())
+                .with_headers(vec!["Content-Type: application/vnd.apple.mpegurl".into()])
+        }
+        "/movie/1080/index.m3u8" => {
+            let media = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\ns1.ts\n#EXTINF:10.0,\ns2.ts\n#EXT-X-ENDLIST\n";
+            HlsResp::ok(media.as_bytes().to_vec())
+                .with_headers(vec!["Content-Type: application/vnd.apple.mpegurl".into()])
+        }
+        _ => HlsResp::ok(vec![]).set_status("404 Not Found"),
+    }))
+    .await;
+
+    let headers = RequestHeaders {
+        referer: Some("https://site.example/watch/1".into()),
+        cookies: Some("session=abc".into()),
+        ..Default::default()
+    };
+    let info = hls::resolve_master(
+        &shared(),
+        &format!("http://127.0.0.1:{port}/movie/master.m3u8"),
+        &headers,
+        "test-ua",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(seen_referer.lock().unwrap().as_deref(), Some("https://site.example/watch/1"));
+    assert_eq!(seen_cookie.lock().unwrap().as_deref(), Some("session=abc"));
+    assert_eq!(info.site, "HLS");
+    assert_eq!(info.title, "movie");
+    assert_eq!(info.options.len(), 4, "{:?}", info.options);
+    assert_eq!(info.options[0].quality, "1080p60");
+    assert_eq!(info.options[0].tag, "Full HD");
+    assert_eq!(info.options[0].codec, "H.264");
+    assert_eq!(info.options[0].duration, 20);
+    // 4_000_000 bps * 20s / 8 = 10_000_000 bytes
+    assert_eq!(info.options[0].size, 10_000_000);
+    assert!(info.options[0].sub.starts_with('~'), "sub={}", info.options[0].sub);
+    assert_eq!(
+        info.options[0].audio_url.as_deref(),
+        Some(format!("http://127.0.0.1:{port}/movie/audio/ar.m3u8").as_str())
+    );
+    assert_eq!(info.options[1].quality, "720p");
+    assert_eq!(info.options[1].size, 6_000_000);
+    assert_eq!(info.options[2].quality, "360p");
+    assert_eq!(info.options[3].quality, "audio");
+    assert_eq!(info.options[3].video_url, format!("http://127.0.0.1:{port}/movie/audio/ar.m3u8"));
+}
+
+#[tokio::test]
+async fn hls_separate_audio_downloads_and_muxes_to_mp4() {
+    let Some(ffmpeg) = swiftget_engine::mux::find_ffmpeg() else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("ezoo-hls-sep-mux-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let save_dir = dir.join("out");
+    std::fs::create_dir_all(&save_dir).unwrap();
+
+    // Generate real video-only and audio-only MPEG-TS segments with ffmpeg.
+    let v_ts = dir.join("v.ts");
+    let a_ts = dir.join("a.ts");
+    let ok_v = std::process::Command::new(&ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=2", "-c:v", "mpeg4", "-an", "-f", "mpegts"])
+        .arg(&v_ts)
+        .status()
+        .unwrap();
+    assert!(ok_v.success());
+    let ok_a = std::process::Command::new(&ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:a", "aac", "-vn", "-f", "mpegts"])
+        .arg(&a_ts)
+        .status()
+        .unwrap();
+    assert!(ok_a.success());
+    let v_bytes = Arc::new(std::fs::read(&v_ts).unwrap());
+    let a_bytes = Arc::new(std::fs::read(&a_ts).unwrap());
+
+    let (vb, ab) = (v_bytes.clone(), a_bytes.clone());
+    let port = serve_hls(Arc::new(move |req| match req.path.as_str() {
+        "/video/index.m3u8" => HlsResp::ok(b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nseg0.ts\n#EXT-X-ENDLIST\n".to_vec())
+            .with_headers(vec!["Content-Type: application/vnd.apple.mpegurl".into()]),
+        "/video/seg0.ts" => HlsResp::ok((*vb).clone()),
+        "/audio/index.m3u8" => HlsResp::ok(b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nseg0.ts\n#EXT-X-ENDLIST\n".to_vec())
+            .with_headers(vec!["Content-Type: application/vnd.apple.mpegurl".into()]),
+        "/audio/seg0.ts" => HlsResp::ok((*ab).clone()),
+        _ => HlsResp::ok(vec![]).set_status("404 Not Found"),
+    }))
+    .await;
+
+    let mgr = swiftget_engine::Manager::new(tokio::runtime::Handle::current(), dir.join("data")).unwrap();
+    let id = mgr.add(swiftget_engine::NewDownload {
+        url: format!("http://127.0.0.1:{port}/video/index.m3u8"),
+        audio_url: Some(format!("http://127.0.0.1:{port}/audio/index.m3u8")),
+        file_name: Some("clip.mp4".into()),
+        save_dir: Some(save_dir.clone()),
+        start: true,
+        ..Default::default()
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = mgr.get(id).unwrap();
+        if v.status == swiftget_engine::Status::Completed {
+            break;
+        }
+        assert_ne!(v.status, swiftget_engine::Status::Failed, "download failed: {:?}", v.error);
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for separate-audio HLS mux");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let out_file = save_dir.join("clip.mp4");
+    assert!(out_file.is_file(), "final MP4 must exist");
+    let probe = std::process::Command::new(&ffmpeg).arg("-i").arg(&out_file).output().unwrap();
+    let info = String::from_utf8_lossy(&probe.stderr);
+    assert!(info.contains("mp4") && info.contains("Video: mpeg4") && info.contains("Audio: aac"), "{info}");
+    // Verify no leftover temp files/dirs in save_dir
+    let leftover: Vec<String> = std::fs::read_dir(&save_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(leftover, vec!["clip.mp4".to_string()], "no temp files should remain");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn hls_single_stream_named_mp4_is_remuxed_from_mpegts_to_mp4() {
+    let Some(ffmpeg) = swiftget_engine::mux::find_ffmpeg() else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("ezoo-hls-mp4-remux-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let save_dir = dir.join("out");
+    std::fs::create_dir_all(&save_dir).unwrap();
+
+    let ts = dir.join("muxed.ts");
+    let ok = std::process::Command::new(&ffmpeg)
+        .args([
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=2",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+            "-c:v", "mpeg4", "-c:a", "aac", "-f", "mpegts",
+        ])
+        .arg(&ts)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let ts_bytes = Arc::new(std::fs::read(&ts).unwrap());
+
+    let tb = ts_bytes.clone();
+    let port = serve_hls(Arc::new(move |req| match req.path.as_str() {
+        "/index.m3u8" => HlsResp::ok(b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nseg0.ts\n#EXT-X-ENDLIST\n".to_vec())
+            .with_headers(vec!["Content-Type: application/vnd.apple.mpegurl".into()]),
+        "/seg0.ts" => HlsResp::ok((*tb).clone()),
+        _ => HlsResp::ok(vec![]).set_status("404 Not Found"),
+    }))
+    .await;
+
+    let mgr = swiftget_engine::Manager::new(tokio::runtime::Handle::current(), dir.join("data")).unwrap();
+    let id = mgr.add(swiftget_engine::NewDownload {
+        url: format!("http://127.0.0.1:{port}/index.m3u8"),
+        file_name: Some("single.mp4".into()),
+        save_dir: Some(save_dir.clone()),
+        start: true,
+        ..Default::default()
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = mgr.get(id).unwrap();
+        if v.status == swiftget_engine::Status::Completed {
+            break;
+        }
+        assert_ne!(v.status, swiftget_engine::Status::Failed, "download failed: {:?}", v.error);
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for HLS remux");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let out_file = save_dir.join("single.mp4");
+    assert!(out_file.is_file());
+    let probe = std::process::Command::new(&ffmpeg).arg("-i").arg(&out_file).output().unwrap();
+    let info = String::from_utf8_lossy(&probe.stderr);
+    assert!(info.contains("mov,mp4") && info.contains("Video: mpeg4") && info.contains("Audio: aac"), "{info}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn hls_resolve_master_does_not_leak_cookies_cross_host() {
+    let master_cookie = Arc::new(Mutex::new(None::<String>));
+    let variant_cookie = Arc::new(Mutex::new(None::<String>));
+    let redir_master_cookie = Arc::new(Mutex::new(None::<String>));
+    let redir_variant_cookie = Arc::new(Mutex::new(None::<String>));
+
+    let vc = variant_cookie.clone();
+    let rmc = redir_master_cookie.clone();
+    let rvc = redir_variant_cookie.clone();
+    // Server B on distinct host 127.0.0.2
+    let port_b = serve_hls_on(
+        "127.0.0.2",
+        Arc::new(move |req| match req.path.as_str() {
+            "/cdn/1080/index.m3u8" => {
+                *vc.lock().unwrap() = req.cookie.clone();
+                HlsResp::ok(b"#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\ns1.ts\n#EXT-X-ENDLIST\n".to_vec())
+                    .with_headers(vec!["Content-Type: application/vnd.apple.mpegurl".into()])
+            }
+            "/redir/master.m3u8" => {
+                *rmc.lock().unwrap() = req.cookie.clone();
+                HlsResp::ok(
+                    b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n720/index.m3u8\n".to_vec(),
+                )
+                .with_headers(vec!["Content-Type: application/vnd.apple.mpegurl".into()])
+            }
+            "/redir/720/index.m3u8" => {
+                *rvc.lock().unwrap() = req.cookie.clone();
+                HlsResp::ok(b"#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\ns1.ts\n#EXT-X-ENDLIST\n".to_vec())
+                    .with_headers(vec!["Content-Type: application/vnd.apple.mpegurl".into()])
+            }
+            _ => HlsResp::ok(vec![]).set_status("404 Not Found"),
+        }),
+    )
+    .await;
+
+    let mc = master_cookie.clone();
+    // Server A on 127.0.0.1 whose master points its variant at Server B (127.0.0.2)
+    let port_a = serve_hls_on(
+        "127.0.0.1",
+        Arc::new(move |req| match req.path.as_str() {
+            "/master.m3u8" => {
+                *mc.lock().unwrap() = req.cookie.clone();
+                let body = format!(
+                    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080\nhttp://127.0.0.2:{port_b}/cdn/1080/index.m3u8\n"
+                );
+                HlsResp::ok(body.into_bytes())
+                    .with_headers(vec!["Content-Type: application/vnd.apple.mpegurl".into()])
+            }
+            "/redir.m3u8" => HlsResp::ok(vec![])
+                .set_status("302 Found")
+                .with_headers(vec![format!("Location: http://127.0.0.2:{port_b}/redir/master.m3u8")]),
+            _ => HlsResp::ok(vec![]).set_status("404 Not Found"),
+        }),
+    )
+    .await;
+
+    // 1. Direct cross-host variant probe: master receives host A's cookie, variant on host B must NOT.
+    let headers = RequestHeaders {
+        cookies: Some("session=host-a-secret".into()),
+        ..Default::default()
+    };
+    let info = hls::resolve_master(
+        &shared(),
+        &format!("http://127.0.0.1:{port_a}/master.m3u8"),
+        &headers,
+        "test-ua",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(info.options.len(), 1);
+    assert_eq!(info.options[0].duration, 10);
+    assert_eq!(master_cookie.lock().unwrap().as_deref(), Some("session=host-a-secret"));
+    assert_eq!(
+        variant_cookie.lock().unwrap().as_deref(),
+        None,
+        "master-scoped cookie must not leak to cross-host variant probe"
+    );
+
+    // 2. Cross-host redirect of master: neither redirected master nor its relative variant gets host A's cookie.
+    let info2 = hls::resolve_master(
+        &shared(),
+        &format!("http://127.0.0.1:{port_a}/redir.m3u8"),
+        &headers,
+        "test-ua",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(info2.options.len(), 1);
+    assert_eq!(info2.options[0].duration, 10);
+    assert_eq!(
+        redir_master_cookie.lock().unwrap().as_deref(),
+        None,
+        "cross-host redirect must strip Cookie header"
+    );
+    assert_eq!(
+        redir_variant_cookie.lock().unwrap().as_deref(),
+        None,
+        "variant probe after cross-host master redirect must not re-attach host A's cookie"
+    );
+
+    // 3. Per-target BrowserCookie re-scoping: host A gets only host A's cookie, host B gets only host B's.
+    *master_cookie.lock().unwrap() = None;
+    *variant_cookie.lock().unwrap() = None;
+    let browser_cookies = vec![
+        swiftget_engine::ytdlp::BrowserCookie {
+            domain: "127.0.0.1".into(),
+            name: "host_a".into(),
+            value: "1".into(),
+            path: "/".into(),
+            secure: false,
+            expiration_date: None,
+        },
+        swiftget_engine::ytdlp::BrowserCookie {
+            domain: "127.0.0.2".into(),
+            name: "host_b".into(),
+            value: "2".into(),
+            path: "/cdn".into(),
+            secure: false,
+            expiration_date: None,
+        },
+    ];
+    let info3 = hls::resolve_master_timeout(
+        &shared(),
+        &format!("http://127.0.0.1:{port_a}/master.m3u8"),
+        &RequestHeaders::default(),
+        Some(&browser_cookies),
+        "test-ua",
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert_eq!(info3.options.len(), 1);
+    assert_eq!(info3.options[0].duration, 10);
+    assert_eq!(master_cookie.lock().unwrap().as_deref(), Some("host_a=1"));
+    assert_eq!(
+        variant_cookie.lock().unwrap().as_deref(),
+        Some("host_b=2"),
+        "variant probe must only receive cookies scoped to its own host/path"
+    );
 }

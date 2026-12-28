@@ -771,7 +771,18 @@ fn handle(mut req: Request, door: Door, config: &impl Fn() -> String, on_event: 
                 let _done = Done;
                 let cookies = (!r.cookie_list.is_empty()).then_some(r.cookie_list.as_slice());
                 let referer = r.referer.as_deref().filter(|u| is_http(u));
-                let body = match swiftget_engine::ytdlp::resolve_for(&r.url, cookies, referer) {
+                let hls_headers = swiftget_engine::RequestHeaders {
+                    referer: referer.map(str::to_string),
+                    ..Default::default()
+                };
+                let resolved = if swiftget_engine::hls::is_hls_url(&r.url) {
+                    resolve_hls_sync(&r.url, &hls_headers, cookies)
+                        .or_else(|_| swiftget_engine::ytdlp::resolve_for(&r.url, cookies, referer))
+                } else {
+                    swiftget_engine::ytdlp::resolve_for(&r.url, cookies, referer)
+                        .or_else(|e| resolve_hls_sync(&r.url, &hls_headers, cookies).map_err(|_| e))
+                };
+                let body = match resolved {
                     Ok(info) => serde_json::json!({
                         "ok": true, "title": info.title, "site": info.site, "options": info.options, "subtitles": info.subtitles, "chapters": info.chapters
                     }),
@@ -782,6 +793,40 @@ fn handle(mut req: Request, door: Door, config: &impl Fn() -> String, on_event: 
         }
         _ => reply(req, 404, r#"{"error":"not found"}"#),
     }
+}
+
+/// One lasting Tokio runtime shared by synchronous API helpers (`/can-fetch`,
+/// native HLS `/resolve`).
+fn api_rt() -> Option<&'static tokio::runtime::Runtime> {
+    static RT: std::sync::LazyLock<Option<tokio::runtime::Runtime>> =
+        std::sync::LazyLock::new(|| tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().ok());
+    RT.as_ref()
+}
+
+/// Resolve an HLS master/media playlist directly in the engine (with per-target
+/// host-scoped cookies and Referer), without needing yt-dlp.
+fn resolve_hls_sync(
+    url: &str,
+    headers: &swiftget_engine::RequestHeaders,
+    cookies: Option<&[swiftget_engine::ytdlp::BrowserCookie]>,
+) -> anyhow::Result<swiftget_engine::ytdlp::YtInfo> {
+    let rt = api_rt().ok_or_else(|| anyhow::anyhow!("runtime unavailable"))?;
+    let client = swiftget_engine::http::build_client_with(&swiftget_engine::http::current_proxy())?;
+    let shared = swiftget_engine::http::Shared::new(client, swiftget_engine::limiter::SpeedLimiter::new(0));
+    let url = url.to_string();
+    let headers = headers.clone();
+    let cookies: Option<Vec<swiftget_engine::ytdlp::BrowserCookie>> = cookies.map(|c| c.to_vec());
+    rt.block_on(async move {
+        swiftget_engine::hls::resolve_master_timeout(
+            &shared,
+            &url,
+            &headers,
+            cookies.as_deref(),
+            swiftget_engine::config::DEFAULT_USER_AGENT,
+            Duration::from_secs(25),
+        )
+        .await
+    })
 }
 
 /// Whether the program gets a file at `add.url` with the browser's sign-in
@@ -799,11 +844,7 @@ fn can_fetch(add: &AddRequest) -> bool {
     if let Some(list) = &add.headers {
         swiftget_engine::ytdlp::apply_headers(&mut headers, list);
     }
-    // one lasting runtime for these looks: the answer a look keeps for the
-    // download stays open only while the runtime it came on runs
-    static RT: std::sync::LazyLock<Option<tokio::runtime::Runtime>> =
-        std::sync::LazyLock::new(|| tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().ok());
-    let Some(rt) = RT.as_ref() else { return true };
+    let Some(rt) = api_rt() else { return true };
     let Ok(client) = swiftget_engine::http::build_client_with(&swiftget_engine::http::current_proxy()) else { return true };
     let url = add.url.clone();
     rt.block_on(async move {
