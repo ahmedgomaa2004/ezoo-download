@@ -542,7 +542,8 @@ pub fn cookie_header_for_url(cookies: &[BrowserCookie], target_url: &str) -> Opt
     let mut pairs = Vec::new();
     for c in cookies {
         if c.name.is_empty()
-            || c.name.contains(['\r', '\n', ';', '\0'])
+            || c.name.contains(['\r', '\n', ';', '\0', '='])
+            || c.name.chars().any(char::is_whitespace)
             || c.value.contains(['\r', '\n', ';', '\0'])
         {
             continue;
@@ -608,6 +609,16 @@ fn title_from_hls_url(url: &str) -> String {
     "video".into()
 }
 
+fn same_cookie_origin(from: &str, to: &str) -> bool {
+    let (Ok(a), Ok(b)) = (url::Url::parse(from), url::Url::parse(to)) else {
+        return false;
+    };
+    let downgraded = a.scheme() == "https" && b.scheme() != "https";
+    !downgraded
+        && a.host_str().map(str::to_ascii_lowercase) == b.host_str().map(str::to_ascii_lowercase)
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
 /// Resolve an HLS master (or media) playlist into selectable download options
 /// with estimated file sizes and matched separate audio tracks.
 pub async fn resolve_master(
@@ -617,21 +628,28 @@ pub async fn resolve_master(
     user_agent: &str,
     cancel: &CancellationToken,
 ) -> anyhow::Result<YtInfo> {
-    resolve_master_with_limits(shared, url, headers, user_agent, HlsLimits::default(), cancel).await
+    resolve_master_with_limits(shared, url, headers, None, user_agent, HlsLimits::default(), cancel).await
 }
 
-/// Same as [`resolve_master`], with explicit timeouts and streaming size bounds.
+/// Same as [`resolve_master`], with explicit timeouts, streaming size bounds,
+/// and optional raw `browser_cookies` re-scoped independently per fetch target.
 pub async fn resolve_master_with_limits(
     shared: &Shared,
     url: &str,
     headers: &RequestHeaders,
+    browser_cookies: Option<&[BrowserCookie]>,
     user_agent: &str,
     limits: HlsLimits,
     cancel: &CancellationToken,
 ) -> anyhow::Result<YtInfo> {
+    let mut master_headers = headers.clone();
+    if let Some(list) = browser_cookies {
+        master_headers.cookies = cookie_header_for_url(list, url);
+        master_headers.extra.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+    }
     let job = HlsJob {
         url: url.to_string(),
-        headers: headers.clone(),
+        headers: master_headers,
         user_agent: user_agent.to_string(),
         output: PathBuf::new(),
         temp_dir: PathBuf::new(),
@@ -701,9 +719,24 @@ pub async fn resolve_master_with_limits(
     });
 
     // Best-effort probe of the first variant playlist for total duration (and DRM check).
+    // Cookies are re-scoped to the variant URL (or dropped on cross-host/port/downgrade)
+    // so master-scoped cookies are never sent to a different CDN host.
     let mut duration = 0u64;
     if let Some(first) = variants.first() {
-        if let Ok((media_text, media_url)) = fetch_text(shared, &job, &first.url, limits.max_playlist_bytes, limits, cancel).await {
+        let mut probe_headers = headers.clone();
+        if let Some(list) = browser_cookies {
+            probe_headers.cookies = cookie_header_for_url(list, &first.url);
+            probe_headers.extra.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+        } else if !same_cookie_origin(url, &final_url) || !same_cookie_origin(url, &first.url) {
+            probe_headers.cookies = None;
+            probe_headers.extra.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+        }
+        let probe_job = HlsJob {
+            url: first.url.clone(),
+            headers: probe_headers,
+            ..job
+        };
+        if let Ok((media_text, media_url)) = fetch_text(shared, &probe_job, &first.url, limits.max_playlist_bytes, limits, cancel).await {
             if media_text.trim_start().starts_with("#EXTM3U") {
                 match parse_media(&media_url, &media_text) {
                     Ok(pl) => duration = pl.duration().round() as u64,
@@ -812,11 +845,17 @@ pub async fn resolve_master_timeout(
     shared: &Shared,
     url: &str,
     headers: &RequestHeaders,
+    browser_cookies: Option<&[BrowserCookie]>,
     user_agent: &str,
     timeout: Duration,
 ) -> anyhow::Result<YtInfo> {
     let cancel = CancellationToken::new();
-    match tokio::time::timeout(timeout, resolve_master(shared, url, headers, user_agent, &cancel)).await {
+    match tokio::time::timeout(
+        timeout,
+        resolve_master_with_limits(shared, url, headers, browser_cookies, user_agent, HlsLimits::default(), &cancel),
+    )
+    .await
+    {
         Ok(r) => r,
         Err(_) => {
             cancel.cancel();
@@ -1140,6 +1179,8 @@ mod tests {
             BrowserCookie { domain: "cdn.example.com".into(), name: "scoped".into(), value: "2".into(), path: "/video".into(), secure: false, expiration_date: None },
             BrowserCookie { domain: "evil.com".into(), name: "leak".into(), value: "3".into(), path: "/".into(), secure: false, expiration_date: None },
             BrowserCookie { domain: ".example.com".into(), name: "bad\r\n".into(), value: "4".into(), path: "/".into(), secure: false, expiration_date: None },
+            BrowserCookie { domain: ".example.com".into(), name: "bad=name".into(), value: "5".into(), path: "/".into(), secure: false, expiration_date: None },
+            BrowserCookie { domain: ".example.com".into(), name: "bad name".into(), value: "6".into(), path: "/".into(), secure: false, expiration_date: None },
         ];
         assert_eq!(
             cookie_header_for_url(&cookies, "https://cdn.example.com/video/master.m3u8").as_deref(),

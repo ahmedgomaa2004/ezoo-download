@@ -58,7 +58,11 @@ impl HlsResp {
 }
 
 async fn serve_hls(handler: Arc<dyn Fn(&HlsReq) -> HlsResp + Send + Sync>) -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    serve_hls_on("127.0.0.1", handler).await
+}
+
+async fn serve_hls_on(ip: &str, handler: Arc<dyn Fn(&HlsReq) -> HlsResp + Send + Sync>) -> u16 {
+    let listener = TcpListener::bind(format!("{ip}:0")).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         while let Ok((sock, _)) = listener.accept().await {
@@ -994,4 +998,148 @@ async fn hls_single_stream_named_mp4_is_remuxed_from_mpegts_to_mp4() {
     let info = String::from_utf8_lossy(&probe.stderr);
     assert!(info.contains("mov,mp4") && info.contains("Video: mpeg4") && info.contains("Audio: aac"), "{info}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn hls_resolve_master_does_not_leak_cookies_cross_host() {
+    let master_cookie = Arc::new(Mutex::new(None::<String>));
+    let variant_cookie = Arc::new(Mutex::new(None::<String>));
+    let redir_master_cookie = Arc::new(Mutex::new(None::<String>));
+    let redir_variant_cookie = Arc::new(Mutex::new(None::<String>));
+
+    let vc = variant_cookie.clone();
+    let rmc = redir_master_cookie.clone();
+    let rvc = redir_variant_cookie.clone();
+    // Server B on distinct host 127.0.0.2
+    let port_b = serve_hls_on(
+        "127.0.0.2",
+        Arc::new(move |req| match req.path.as_str() {
+            "/cdn/1080/index.m3u8" => {
+                *vc.lock().unwrap() = req.cookie.clone();
+                HlsResp::ok(b"#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\ns1.ts\n#EXT-X-ENDLIST\n".to_vec())
+                    .with_headers(vec!["Content-Type: application/vnd.apple.mpegurl".into()])
+            }
+            "/redir/master.m3u8" => {
+                *rmc.lock().unwrap() = req.cookie.clone();
+                HlsResp::ok(
+                    b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n720/index.m3u8\n".to_vec(),
+                )
+                .with_headers(vec!["Content-Type: application/vnd.apple.mpegurl".into()])
+            }
+            "/redir/720/index.m3u8" => {
+                *rvc.lock().unwrap() = req.cookie.clone();
+                HlsResp::ok(b"#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\ns1.ts\n#EXT-X-ENDLIST\n".to_vec())
+                    .with_headers(vec!["Content-Type: application/vnd.apple.mpegurl".into()])
+            }
+            _ => HlsResp::ok(vec![]).set_status("404 Not Found"),
+        }),
+    )
+    .await;
+
+    let mc = master_cookie.clone();
+    // Server A on 127.0.0.1 whose master points its variant at Server B (127.0.0.2)
+    let port_a = serve_hls_on(
+        "127.0.0.1",
+        Arc::new(move |req| match req.path.as_str() {
+            "/master.m3u8" => {
+                *mc.lock().unwrap() = req.cookie.clone();
+                let body = format!(
+                    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080\nhttp://127.0.0.2:{port_b}/cdn/1080/index.m3u8\n"
+                );
+                HlsResp::ok(body.into_bytes())
+                    .with_headers(vec!["Content-Type: application/vnd.apple.mpegurl".into()])
+            }
+            "/redir.m3u8" => HlsResp::ok(vec![])
+                .set_status("302 Found")
+                .with_headers(vec![format!("Location: http://127.0.0.2:{port_b}/redir/master.m3u8")]),
+            _ => HlsResp::ok(vec![]).set_status("404 Not Found"),
+        }),
+    )
+    .await;
+
+    // 1. Direct cross-host variant probe: master receives host A's cookie, variant on host B must NOT.
+    let headers = RequestHeaders {
+        cookies: Some("session=host-a-secret".into()),
+        ..Default::default()
+    };
+    let info = hls::resolve_master(
+        &shared(),
+        &format!("http://127.0.0.1:{port_a}/master.m3u8"),
+        &headers,
+        "test-ua",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(info.options.len(), 1);
+    assert_eq!(info.options[0].duration, 10);
+    assert_eq!(master_cookie.lock().unwrap().as_deref(), Some("session=host-a-secret"));
+    assert_eq!(
+        variant_cookie.lock().unwrap().as_deref(),
+        None,
+        "master-scoped cookie must not leak to cross-host variant probe"
+    );
+
+    // 2. Cross-host redirect of master: neither redirected master nor its relative variant gets host A's cookie.
+    let info2 = hls::resolve_master(
+        &shared(),
+        &format!("http://127.0.0.1:{port_a}/redir.m3u8"),
+        &headers,
+        "test-ua",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(info2.options.len(), 1);
+    assert_eq!(info2.options[0].duration, 10);
+    assert_eq!(
+        redir_master_cookie.lock().unwrap().as_deref(),
+        None,
+        "cross-host redirect must strip Cookie header"
+    );
+    assert_eq!(
+        redir_variant_cookie.lock().unwrap().as_deref(),
+        None,
+        "variant probe after cross-host master redirect must not re-attach host A's cookie"
+    );
+
+    // 3. Per-target BrowserCookie re-scoping: host A gets only host A's cookie, host B gets only host B's.
+    *master_cookie.lock().unwrap() = None;
+    *variant_cookie.lock().unwrap() = None;
+    let browser_cookies = vec![
+        swiftget_engine::ytdlp::BrowserCookie {
+            domain: "127.0.0.1".into(),
+            name: "host_a".into(),
+            value: "1".into(),
+            path: "/".into(),
+            secure: false,
+            expiration_date: None,
+        },
+        swiftget_engine::ytdlp::BrowserCookie {
+            domain: "127.0.0.2".into(),
+            name: "host_b".into(),
+            value: "2".into(),
+            path: "/cdn".into(),
+            secure: false,
+            expiration_date: None,
+        },
+    ];
+    let info3 = hls::resolve_master_timeout(
+        &shared(),
+        &format!("http://127.0.0.1:{port_a}/master.m3u8"),
+        &RequestHeaders::default(),
+        Some(&browser_cookies),
+        "test-ua",
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert_eq!(info3.options.len(), 1);
+    assert_eq!(info3.options[0].duration, 10);
+    assert_eq!(master_cookie.lock().unwrap().as_deref(), Some("host_a=1"));
+    assert_eq!(
+        variant_cookie.lock().unwrap().as_deref(),
+        Some("host_b=2"),
+        "variant probe must only receive cookies scoped to its own host/path"
+    );
 }

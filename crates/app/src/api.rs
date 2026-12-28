@@ -773,15 +773,14 @@ fn handle(mut req: Request, door: Door, config: &impl Fn() -> String, on_event: 
                 let referer = r.referer.as_deref().filter(|u| is_http(u));
                 let hls_headers = swiftget_engine::RequestHeaders {
                     referer: referer.map(str::to_string),
-                    cookies: swiftget_engine::hls::cookie_header_for_url(&r.cookie_list, &r.url),
                     ..Default::default()
                 };
                 let resolved = if swiftget_engine::hls::is_hls_url(&r.url) {
-                    resolve_hls_sync(&r.url, &hls_headers)
+                    resolve_hls_sync(&r.url, &hls_headers, cookies)
                         .or_else(|_| swiftget_engine::ytdlp::resolve_for(&r.url, cookies, referer))
                 } else {
                     swiftget_engine::ytdlp::resolve_for(&r.url, cookies, referer)
-                        .or_else(|e| resolve_hls_sync(&r.url, &hls_headers).map_err(|_| e))
+                        .or_else(|e| resolve_hls_sync(&r.url, &hls_headers, cookies).map_err(|_| e))
                 };
                 let body = match resolved {
                     Ok(info) => serde_json::json!({
@@ -804,19 +803,25 @@ fn api_rt() -> Option<&'static tokio::runtime::Runtime> {
     RT.as_ref()
 }
 
-/// Resolve an HLS master/media playlist directly in the engine (with host-scoped
-/// cookies and Referer), without needing yt-dlp.
-fn resolve_hls_sync(url: &str, headers: &swiftget_engine::RequestHeaders) -> anyhow::Result<swiftget_engine::ytdlp::YtInfo> {
+/// Resolve an HLS master/media playlist directly in the engine (with per-target
+/// host-scoped cookies and Referer), without needing yt-dlp.
+fn resolve_hls_sync(
+    url: &str,
+    headers: &swiftget_engine::RequestHeaders,
+    cookies: Option<&[swiftget_engine::ytdlp::BrowserCookie]>,
+) -> anyhow::Result<swiftget_engine::ytdlp::YtInfo> {
     let rt = api_rt().ok_or_else(|| anyhow::anyhow!("runtime unavailable"))?;
     let client = swiftget_engine::http::build_client_with(&swiftget_engine::http::current_proxy())?;
     let shared = swiftget_engine::http::Shared::new(client, swiftget_engine::limiter::SpeedLimiter::new(0));
     let url = url.to_string();
     let headers = headers.clone();
+    let cookies: Option<Vec<swiftget_engine::ytdlp::BrowserCookie>> = cookies.map(|c| c.to_vec());
     rt.block_on(async move {
         swiftget_engine::hls::resolve_master_timeout(
             &shared,
             &url,
             &headers,
+            cookies.as_deref(),
             swiftget_engine::config::DEFAULT_USER_AGENT,
             Duration::from_secs(25),
         )
