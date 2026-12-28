@@ -530,9 +530,13 @@ impl Manager {
             made?;
             std::fs::rename(&tmp, &part)?;
         }
-        if rec.kind == DownloadKind::Hls && filename::extension(&rec.file_name) == "ts" && mux::find_ffmpeg().is_some() {
+        let ext = filename::extension(&rec.file_name);
+        if rec.kind == DownloadKind::Hls
+            && (ext == "ts" || (ext == "mp4" && is_mpegts_file(&part)))
+            && mux::find_ffmpeg().is_some()
+        {
             // a joined stream: an ordinary MP4 plays everywhere and can be
-            // wound forward; if that fails the .ts file stays as it is
+            // wound forward; if that fails the file stays as it is
             progress.assembling.store(true, Ordering::Relaxed);
             let (input, tmp) = (part.clone(), part.with_extension("mp4tmp"));
             let t2 = tmp.clone();
@@ -548,10 +552,12 @@ impl Manager {
             }
             let made = r.map(|r| r.is_ok()).unwrap_or(false);
             if made && std::fs::rename(&tmp, &part).is_ok() {
-                let (stem, _) = filename::split_ext(&rec.file_name);
-                let mp4 = format!("{stem}.mp4");
-                let name = if rec.replace_file { mp4 } else { filename::unique_name(&rec.save_dir, &mp4) };
-                self.update(id, move |x| x.file_name = name);
+                if ext == "ts" {
+                    let (stem, _) = filename::split_ext(&rec.file_name);
+                    let mp4 = format!("{stem}.mp4");
+                    let name = if rec.replace_file { mp4 } else { filename::unique_name(&rec.save_dir, &mp4) };
+                    self.update(id, move |x| x.file_name = name);
+                }
             } else {
                 let _ = std::fs::remove_file(&tmp);
             }
@@ -815,6 +821,12 @@ impl Manager {
             .audio_url
             .clone()
             .ok_or_else(|| anyhow!("this download has no audio stream"))?;
+        if hls::is_hls_url(&rec.url) || hls::is_hls_url(&audio_url) {
+            let (v_hls, a_hls) = (hls::is_hls_url(&rec.url), hls::is_hls_url(&audio_url));
+            return self
+                .run_hls_dash(id, rec, audio_url, v_hls, a_hls, segs, audio_segs, progress, limiter, cancel, settings)
+                .await;
+        }
         let finished = |t: &SegTable| {
             let t = t.lock_ok();
             !t.is_empty() && segments::all_finished(&t)
@@ -841,6 +853,25 @@ impl Manager {
                 r = probes => r?,
                 _ = cancel.cancelled() => return Err(Cancelled.into()),
             };
+            if vp.kind == DownloadKind::Hls || ap.kind == DownloadKind::Hls {
+                rec.url = vp.final_url.clone();
+                let a_url = ap.final_url.clone();
+                return self
+                    .run_hls_dash(
+                        id,
+                        rec,
+                        a_url,
+                        vp.kind == DownloadKind::Hls,
+                        ap.kind == DownloadKind::Hls,
+                        segs,
+                        audio_segs,
+                        progress,
+                        limiter,
+                        cancel,
+                        settings,
+                    )
+                    .await;
+            }
             let old_audio = rec.total_size.zip(rec.video_size).map(|(t, v)| t.saturating_sub(v));
             if self.relink.lock_ok().contains(&id) {
                 if !segs.lock_ok().is_empty() {
@@ -942,6 +973,188 @@ impl Manager {
         self.finish_file(id, &rec, &progress, &cancel, false).await
     }
 
+    /// Separate-audio HLS download (video HLS + audio HLS, or mixed HLS/HTTP):
+    /// downloads both tracks into temporary part files, merges them with ffmpeg
+    /// into the target container (e.g. MP4) with chapters, and cleans up temps.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_hls_dash(
+        self: &Arc<Self>,
+        id: DownloadId,
+        rec: DownloadRecord,
+        audio_url: String,
+        video_is_hls: bool,
+        audio_is_hls: bool,
+        segs: SegTable,
+        audio_segs: SegTable,
+        progress: Arc<Progress>,
+        limiter: Arc<SpeedLimiter>,
+        cancel: CancellationToken,
+        settings: &Settings,
+    ) -> anyhow::Result<()> {
+        let _ = std::fs::create_dir_all(rec.work_dir());
+        self.update(id, |x| {
+            if x.status == Status::Connecting {
+                x.status = Status::Downloading;
+            }
+        });
+
+        let video_part = rec.video_part_path();
+        let audio_part = rec.audio_part_path();
+        let video_temp_dir = rec.hls_temp_dir();
+        let audio_temp_dir = rec.hls_audio_temp_dir();
+        let ua = settings.user_agent.clone();
+
+        let video_already_done = video_is_hls
+            && std::fs::metadata(&video_part).map(|m| m.len() > 0).unwrap_or(false)
+            && !video_temp_dir.exists();
+        if !video_already_done {
+            if video_is_hls {
+                let vjob = HlsJob {
+                    url: rec.request_url().to_string(),
+                    headers: rec.headers.clone(),
+                    user_agent: ua.clone(),
+                    output: video_part.clone(),
+                    temp_dir: video_temp_dir.clone(),
+                    connections: rec.connections,
+                    retries: settings.retries,
+                    limiter: limiter.clone(),
+                    clip: None,
+                };
+                hls::run(self.shared.clone(), vjob, progress.clone(), cancel.clone()).await?;
+            } else {
+                let client = self.shared.client();
+                let vp = tokio::select! {
+                    r = http::probe(&client, &rec.url, &rec.headers, &ua) => r?,
+                    _ = cancel.cancelled() => return Err(Cancelled.into()),
+                };
+                let video_validator = vp.etag.clone().or_else(|| vp.last_modified.map(http::format_http_date));
+                let vjob = HttpJob {
+                    url: vp.final_url.clone(),
+                    headers: rec.headers.clone(),
+                    user_agent: ua.clone(),
+                    total_size: vp.total_size,
+                    resumable: vp.resumable,
+                    part_path: video_part.clone(),
+                    connections: rec.connections,
+                    min_split: settings.min_split(),
+                    retries: settings.retries,
+                    progress_base: 0,
+                    max_request: http_download::max_request_for(&vp.final_url),
+                    limiter: limiter.clone(),
+                    check: http_download::FileCheck::new(video_validator, None),
+                };
+                http_download::run(self.shared.clone(), vjob, segs, progress.clone(), cancel.clone()).await?;
+            }
+        }
+        let video_bytes = std::fs::metadata(&video_part)
+            .map(|m| m.len())
+            .unwrap_or_else(|_| progress.bytes.load(Ordering::Relaxed));
+        progress.bytes.store(video_bytes, Ordering::Relaxed);
+
+        let audio_already_done = audio_is_hls
+            && std::fs::metadata(&audio_part).map(|m| m.len() > 0).unwrap_or(false)
+            && !audio_temp_dir.exists();
+        if !audio_already_done {
+            if audio_is_hls {
+                let audio_prog = Arc::new(Progress::default());
+                let (main_p, sub_p) = (progress.clone(), audio_prog.clone());
+                let mirror = tokio::spawn(async move {
+                    let mut iv = tokio::time::interval(Duration::from_millis(150));
+                    loop {
+                        iv.tick().await;
+                        main_p
+                            .bytes
+                            .store(video_bytes.saturating_add(sub_p.bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
+                        main_p
+                            .connections
+                            .store(sub_p.connections.load(Ordering::Relaxed), Ordering::Relaxed);
+                    }
+                });
+                let ajob = HlsJob {
+                    url: audio_url,
+                    headers: rec.headers.clone(),
+                    user_agent: ua.clone(),
+                    output: audio_part.clone(),
+                    temp_dir: audio_temp_dir.clone(),
+                    connections: rec.connections,
+                    retries: settings.retries,
+                    limiter: limiter.clone(),
+                    clip: None,
+                };
+                let res = hls::run(self.shared.clone(), ajob, audio_prog.clone(), cancel.clone()).await;
+                mirror.abort();
+                progress.connections.store(0, Ordering::Relaxed);
+                res?;
+            } else {
+                let client = self.shared.client();
+                let ap = tokio::select! {
+                    r = http::probe(&client, &audio_url, &rec.headers, &ua) => r?,
+                    _ = cancel.cancelled() => return Err(Cancelled.into()),
+                };
+                let audio_validator = ap.etag.clone().or_else(|| ap.last_modified.map(http::format_http_date));
+                let ajob = HttpJob {
+                    url: ap.final_url.clone(),
+                    headers: rec.headers.clone(),
+                    user_agent: ua,
+                    total_size: ap.total_size,
+                    resumable: ap.resumable,
+                    part_path: audio_part.clone(),
+                    connections: rec.connections,
+                    min_split: settings.min_split(),
+                    retries: settings.retries,
+                    progress_base: video_bytes,
+                    max_request: http_download::max_request_for(&ap.final_url),
+                    limiter,
+                    check: http_download::FileCheck::new(audio_validator, None),
+                };
+                http_download::run(self.shared.clone(), ajob, audio_segs, progress.clone(), cancel.clone()).await?;
+            }
+        }
+        let audio_bytes = std::fs::metadata(&audio_part).map(|m| m.len()).unwrap_or(0);
+        progress.bytes.store(video_bytes.saturating_add(audio_bytes), Ordering::Relaxed);
+
+        // Merge separate video + audio into final container (e.g. MP4)
+        progress.assembling.store(true, Ordering::Relaxed);
+        let (output, name, chapters) = (rec.part_path(), rec.file_name.clone(), rec.chapters.clone());
+        crate::tools::restore_ffmpeg(&self.client()).await;
+        progress.set_step(Some(Step::Join));
+        let (p2, c2) = (progress.clone(), cancel.clone());
+        let (vp_path, ap_path) = (video_part.clone(), audio_part.clone());
+        let joined = tokio::task::spawn_blocking(move || {
+            mux::merge_with_chapters(&vp_path, &ap_path, &output, &name, &chapters, &|f| p2.step_at(f), Some(&c2))
+        })
+        .await?;
+        if joined.is_err() {
+            progress.set_step(None);
+        }
+        joined?;
+        let _ = std::fs::remove_file(&video_part);
+        let _ = std::fs::remove_file(&audio_part);
+        let _ = std::fs::remove_dir_all(&video_temp_dir);
+        let _ = std::fs::remove_dir_all(&audio_temp_dir);
+        self.finish_file(id, &rec, &progress, &cancel, false).await
+    }
+
+}
+
+/// Sniff whether a local file begins with MPEG-TS packet sync bytes (`0x47`
+/// every 188 bytes) so `.mp4`-named TS streams are remuxed while fMP4 stays as-is.
+fn is_mpegts_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 376];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    if n >= 376 {
+        buf[0] == 0x47 && buf[188] == 0x47
+    } else if n >= 188 {
+        buf[0] == 0x47
+    } else {
+        false
+    }
 }
 
 /// Where the work of a cut goes (streams).

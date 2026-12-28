@@ -6,8 +6,9 @@
 
 use crate::http::{client_for, parse_content_range, request, ConnGuard, HttpStatus, NetDrop, Progress, SendOrdered, Shared};
 use crate::http_download::Cancelled;
-use crate::m3u8::{self, best_variant, parse_media, InitMap};
-use crate::model::RequestHeaders;
+use crate::m3u8::{self, best_variant, parse_master, parse_media, InitMap};
+use crate::model::{fmt_size, RequestHeaders};
+use crate::ytdlp::{BrowserCookie, YtInfo, YtOption};
 use anyhow::{anyhow, bail, Context};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -522,6 +523,308 @@ fn verify_saved_part(part: &Path, meta: &Path, expected_fp: &str) -> Option<u64>
     (disk_len == len).then_some(len)
 }
 
+/// Whether a URL path clearly points to an HLS playlist (`.m3u8`).
+pub fn is_hls_url(url: &str) -> bool {
+    let path = url.split(&['?', '#'][..]).next().unwrap_or("");
+    path.to_ascii_lowercase().ends_with(".m3u8")
+}
+
+/// Build an HTTP `Cookie` header from browser cookies strictly matching
+/// `target_url`'s host, scheme (`secure`), and path.
+pub fn cookie_header_for_url(cookies: &[BrowserCookie], target_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(target_url).ok()?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let url_path = parsed.path();
+    let mut pairs = Vec::new();
+    for c in cookies {
+        if c.name.is_empty()
+            || c.name.contains(['\r', '\n', ';', '\0'])
+            || c.value.contains(['\r', '\n', ';', '\0'])
+        {
+            continue;
+        }
+        if c.secure && scheme != "https" {
+            continue;
+        }
+        let dom = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+        if dom.is_empty() {
+            continue;
+        }
+        if host != dom && !host.ends_with(&format!(".{dom}")) {
+            continue;
+        }
+        let cpath = c.path.trim();
+        if !cpath.is_empty() && cpath != "/" {
+            let trimmed = cpath.trim_end_matches('/');
+            if url_path != trimmed && !url_path.starts_with(&format!("{trimmed}/")) {
+                continue;
+            }
+        }
+        pairs.push(format!("{}={}", c.name, c.value));
+    }
+    (!pairs.is_empty()).then(|| pairs.join("; "))
+}
+
+fn codec_from_hls(codecs: Option<&str>) -> &'static str {
+    let Some(raw) = codecs else { return "" };
+    for tok in raw.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+        if tok.starts_with("av01") {
+            return "AV1";
+        }
+        if tok.starts_with("hvc1") || tok.starts_with("hev1") {
+            return "HEVC";
+        }
+        if tok.starts_with("vp09") || tok.starts_with("vp9") {
+            return "VP9";
+        }
+        if tok.starts_with("avc1") || tok.starts_with("avc3") {
+            return "H.264";
+        }
+    }
+    ""
+}
+
+fn title_from_hls_url(url: &str) -> String {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return "video".into();
+    };
+    let generic = ["master", "index", "playlist", "manifest", "chunklist", "stream", "video"];
+    let segs: Vec<&str> = parsed
+        .path_segments()
+        .map(|s| s.filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+    for seg in segs.iter().rev() {
+        let stem = seg.strip_suffix(".m3u8").or_else(|| seg.strip_suffix(".M3U8")).unwrap_or(seg);
+        let clean = crate::filename::sanitize(stem);
+        let lower = clean.to_ascii_lowercase();
+        if !clean.is_empty() && !generic.contains(&lower.as_str()) {
+            return clean;
+        }
+    }
+    "video".into()
+}
+
+/// Resolve an HLS master (or media) playlist into selectable download options
+/// with estimated file sizes and matched separate audio tracks.
+pub async fn resolve_master(
+    shared: &Shared,
+    url: &str,
+    headers: &RequestHeaders,
+    user_agent: &str,
+    cancel: &CancellationToken,
+) -> anyhow::Result<YtInfo> {
+    resolve_master_with_limits(shared, url, headers, user_agent, HlsLimits::default(), cancel).await
+}
+
+/// Same as [`resolve_master`], with explicit timeouts and streaming size bounds.
+pub async fn resolve_master_with_limits(
+    shared: &Shared,
+    url: &str,
+    headers: &RequestHeaders,
+    user_agent: &str,
+    limits: HlsLimits,
+    cancel: &CancellationToken,
+) -> anyhow::Result<YtInfo> {
+    let job = HlsJob {
+        url: url.to_string(),
+        headers: headers.clone(),
+        user_agent: user_agent.to_string(),
+        output: PathBuf::new(),
+        temp_dir: PathBuf::new(),
+        connections: 1,
+        retries: 0,
+        limiter: Arc::new(crate::limiter::SpeedLimiter::new(0)),
+        clip: None,
+    };
+    let (text, final_url) = fetch_text(shared, &job, url, limits.max_playlist_bytes, limits, cancel)
+        .await
+        .context("could not load HLS playlist")?;
+    if !text.trim_start().starts_with("#EXTM3U") {
+        bail!("not a valid HLS playlist");
+    }
+    let opt_headers: Vec<(String, String)> = headers
+        .referer
+        .as_ref()
+        .map(|r| vec![("Referer".into(), r.clone())])
+        .unwrap_or_default();
+    let title = title_from_hls_url(&final_url);
+
+    let master = parse_master(&final_url, &text)?;
+    if master.variants.is_empty() {
+        let pl = parse_media(&final_url, &text)?;
+        if pl.parts.is_empty() {
+            bail!("the playlist has no parts");
+        }
+        let duration = pl.duration().round() as u64;
+        return Ok(YtInfo {
+            title,
+            site: "HLS".into(),
+            options: vec![YtOption {
+                key: "video|MP4".into(),
+                label: "Video · MP4".into(),
+                sub: String::new(),
+                quality: "video".into(),
+                video_url: final_url,
+                audio_url: None,
+                ext: "mp4".into(),
+                size: 0,
+                headers: opt_headers,
+                tag: String::new(),
+                codec: String::new(),
+                duration,
+                kbps: 0,
+            }],
+            subtitles: Vec::new(),
+            chapters: Vec::new(),
+        });
+    }
+
+    let mut variants = master.variants;
+    variants.sort_by(|a, b| {
+        b.height
+            .cmp(&a.height)
+            .then_with(|| {
+                b.frame_rate
+                    .unwrap_or(0.0)
+                    .partial_cmp(&a.frame_rate.unwrap_or(0.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| {
+                b.average_bandwidth
+                    .unwrap_or(b.bandwidth)
+                    .cmp(&a.average_bandwidth.unwrap_or(a.bandwidth))
+            })
+    });
+
+    // Best-effort probe of the first variant playlist for total duration (and DRM check).
+    let mut duration = 0u64;
+    if let Some(first) = variants.first() {
+        if let Ok((media_text, media_url)) = fetch_text(shared, &job, &first.url, limits.max_playlist_bytes, limits, cancel).await {
+            if media_text.trim_start().starts_with("#EXTM3U") {
+                match parse_media(&media_url, &media_text) {
+                    Ok(pl) => duration = pl.duration().round() as u64,
+                    Err(e) if e.to_string().contains("DRM") => return Err(e),
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    let mut options = Vec::new();
+    let mut seen_keys = HashSet::new();
+    for v in variants {
+        let bw = v.average_bandwidth.unwrap_or(v.bandwidth);
+        let kbps = bw / 1000;
+        let fps = v.frame_rate.map(|f| f.round() as u64).unwrap_or(0);
+        let q = if v.height > 0 {
+            if fps > 30 {
+                format!("{}p{fps}", v.height)
+            } else {
+                format!("{}p", v.height)
+            }
+        } else if kbps > 0 {
+            format!("{kbps}k")
+        } else {
+            "Video".into()
+        };
+        let codec = codec_from_hls(v.codecs.as_deref());
+        let key = if !codec.is_empty() && codec != "H.264" {
+            format!("{q}|MP4 {codec}")
+        } else {
+            format!("{q}|MP4")
+        };
+        if !seen_keys.insert(key.clone()) {
+            continue;
+        }
+        let tag = crate::ytdlp::quality_tag(v.height);
+        let named = if tag.is_empty() { q.clone() } else { format!("{q} {tag}") };
+        let codec_suffix = if codec == "AV1" { " AV1" } else { "" };
+        let size = if duration > 0 && bw > 0 { bw.saturating_mul(duration) / 8 } else { 0 };
+        let sub = if size > 0 {
+            format!("~{}", fmt_size(size))
+        } else if kbps > 0 {
+            format!("{kbps} kbps")
+        } else {
+            String::new()
+        };
+        options.push(YtOption {
+            key,
+            label: format!("{named} · MP4{codec_suffix}"),
+            sub,
+            quality: q,
+            video_url: v.url,
+            audio_url: v.audio_url,
+            ext: "mp4".into(),
+            size,
+            headers: opt_headers.clone(),
+            tag: tag.into(),
+            codec: codec.into(),
+            duration,
+            kbps,
+        });
+    }
+
+    if let Some(audio) = master
+        .audios
+        .iter()
+        .max_by_key(|a| (a.default as u8) * 2 + (a.autoselect as u8))
+    {
+        options.push(YtOption {
+            key: "audio|M4A".into(),
+            label: if !audio.name.is_empty() {
+                format!("Audio only · {} (M4A)", audio.name)
+            } else {
+                "Audio only · M4A".into()
+            },
+            sub: String::new(),
+            quality: "audio".into(),
+            video_url: audio.url.clone(),
+            audio_url: None,
+            ext: "m4a".into(),
+            size: 0,
+            headers: opt_headers,
+            tag: String::new(),
+            codec: String::new(),
+            duration,
+            kbps: 0,
+        });
+    }
+
+    if options.is_empty() {
+        bail!("no downloadable video variant found in HLS playlist");
+    }
+
+    Ok(YtInfo {
+        title,
+        site: "HLS".into(),
+        options,
+        subtitles: Vec::new(),
+        chapters: Vec::new(),
+    })
+}
+
+/// Resolve an HLS master (or media) playlist with a wall-clock timeout.
+pub async fn resolve_master_timeout(
+    shared: &Shared,
+    url: &str,
+    headers: &RequestHeaders,
+    user_agent: &str,
+    timeout: Duration,
+) -> anyhow::Result<YtInfo> {
+    let cancel = CancellationToken::new();
+    match tokio::time::timeout(timeout, resolve_master(shared, url, headers, user_agent, &cancel)).await {
+        Ok(r) => r,
+        Err(_) => {
+            cancel.cancel();
+            bail!("timed out reading HLS playlist")
+        }
+    }
+}
+
 /// Gets the stream (or only the parts of `job.clip`) into `job.output`.
 /// Gives when the first part it took starts in the stream (seconds; 0
 /// without a clip): the clip starts that much later in the file.
@@ -824,5 +1127,29 @@ mod tests {
                 assert_eq!(got, plain, "plain_len={plain_len} chunk_size={chunk_size}");
             }
         }
+    }
+
+    #[test]
+    fn hls_url_and_host_scoped_cookies() {
+        assert!(is_hls_url("https://cdn.example/v/master.m3u8"));
+        assert!(is_hls_url("https://cdn.example/v/master.M3U8?token=abc#frag"));
+        assert!(!is_hls_url("https://cdn.example/v/video.mp4?ref=a.m3u8"));
+
+        let cookies = vec![
+            BrowserCookie { domain: ".example.com".into(), name: "sid".into(), value: "1".into(), path: "/".into(), secure: true, expiration_date: None },
+            BrowserCookie { domain: "cdn.example.com".into(), name: "scoped".into(), value: "2".into(), path: "/video".into(), secure: false, expiration_date: None },
+            BrowserCookie { domain: "evil.com".into(), name: "leak".into(), value: "3".into(), path: "/".into(), secure: false, expiration_date: None },
+            BrowserCookie { domain: ".example.com".into(), name: "bad\r\n".into(), value: "4".into(), path: "/".into(), secure: false, expiration_date: None },
+        ];
+        assert_eq!(
+            cookie_header_for_url(&cookies, "https://cdn.example.com/video/master.m3u8").as_deref(),
+            Some("sid=1; scoped=2")
+        );
+        // Secure cookie must not be sent over plain HTTP, and /other path must not get /video cookie
+        assert_eq!(cookie_header_for_url(&cookies, "http://cdn.example.com/other/master.m3u8"), None);
+        assert_eq!(
+            cookie_header_for_url(&cookies, "http://cdn.example.com/video/master.m3u8").as_deref(),
+            Some("scoped=2")
+        );
     }
 }

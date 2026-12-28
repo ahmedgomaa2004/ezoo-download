@@ -73,20 +73,121 @@ fn resolve(base: &str, rel: &str) -> anyhow::Result<String> {
     Ok(base.join(rel.trim())?.to_string())
 }
 
-/// For a master playlist, return the URL of the highest quality variant.
-pub fn best_variant(base: &str, text: &str) -> anyhow::Result<Option<String>> {
-    let mut best: Option<(u64, String)> = None;
-    let mut pending_bw: Option<u64> = None;
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioRendition {
+    pub group_id: String,
+    pub name: String,
+    pub language: Option<String>,
+    pub default: bool,
+    pub autoselect: bool,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Variant {
+    pub url: String,
+    pub bandwidth: u64,
+    pub average_bandwidth: Option<u64>,
+    pub width: u64,
+    pub height: u64,
+    pub frame_rate: Option<f64>,
+    pub codecs: Option<String>,
+    pub audio_group: Option<String>,
+    pub audio_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MasterPlaylist {
+    pub variants: Vec<Variant>,
+    pub audios: Vec<AudioRendition>,
+}
+
+/// Parse an HLS master playlist (`#EXT-X-STREAM-INF` variants and
+/// `#EXT-X-MEDIA:TYPE=AUDIO` renditions).
+pub fn parse_master(base: &str, text: &str) -> anyhow::Result<MasterPlaylist> {
+    if text.len() > MAX_PLAYLIST_BYTES {
+        bail!("the stream's list is too big");
+    }
+    let mut audios = Vec::new();
+    let mut variants = Vec::new();
+    let mut pending: Option<HashMap<String, String>> = None;
+
     for line in text.lines().map(str::trim) {
-        if let Some(attrs) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(attrs) = line.strip_prefix("#EXT-X-MEDIA:") {
             let a = parse_attrs(attrs);
-            pending_bw = Some(a.get("BANDWIDTH").and_then(|b| b.parse().ok()).unwrap_or(0));
-        } else if !line.is_empty() && !line.starts_with('#') {
-            if let Some(bw) = pending_bw.take() {
-                if best.as_ref().map(|(b, _)| bw > *b).unwrap_or(true) {
-                    best = Some((bw, resolve(base, line)?));
+            if a.get("TYPE").is_some_and(|t| t.eq_ignore_ascii_case("AUDIO")) {
+                if let Some(uri) = a.get("URI").map(String::as_str).map(str::trim).filter(|u| !u.is_empty()) {
+                    if let Ok(url) = resolve(base, uri) {
+                        audios.push(AudioRendition {
+                            group_id: a.get("GROUP-ID").cloned().unwrap_or_default(),
+                            name: a.get("NAME").cloned().unwrap_or_default(),
+                            language: a.get("LANGUAGE").filter(|s| !s.trim().is_empty()).cloned(),
+                            default: a.get("DEFAULT").is_some_and(|v| v.eq_ignore_ascii_case("YES")),
+                            autoselect: a.get("AUTOSELECT").is_some_and(|v| v.eq_ignore_ascii_case("YES")),
+                            url,
+                        });
+                    }
                 }
             }
+        } else if line.starts_with("#EXT-X-I-FRAME-STREAM-INF:") {
+            pending = None;
+        } else if let Some(attrs) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+            pending = Some(parse_attrs(attrs));
+        } else if !line.starts_with('#') {
+            if let Some(a) = pending.take() {
+                let (width, height) = a
+                    .get("RESOLUTION")
+                    .and_then(|r| r.split_once('x').or_else(|| r.split_once('X')))
+                    .and_then(|(w, h)| Some((w.trim().parse::<u64>().ok()?, h.trim().parse::<u64>().ok()?)))
+                    .unwrap_or((0, 0));
+                let bandwidth = a.get("BANDWIDTH").and_then(|b| b.trim().parse().ok()).unwrap_or(0);
+                let average_bandwidth = a.get("AVERAGE-BANDWIDTH").and_then(|b| b.trim().parse().ok()).filter(|&b| b > 0);
+                let frame_rate = a
+                    .get("FRAME-RATE")
+                    .and_then(|f| f.trim().parse::<f64>().ok())
+                    .filter(|f| f.is_finite() && *f > 0.0 && *f <= 240.0);
+                let codecs = a.get("CODECS").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                let audio_group = a.get("AUDIO").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                variants.push(Variant {
+                    url: resolve(base, line)?,
+                    bandwidth,
+                    average_bandwidth,
+                    width,
+                    height,
+                    frame_rate,
+                    codecs,
+                    audio_group,
+                    audio_url: None,
+                });
+            }
+        }
+    }
+
+    // Resolve each variant's audio group against all parsed audio renditions
+    // (works regardless of whether #EXT-X-MEDIA precedes or follows STREAM-INF).
+    for v in &mut variants {
+        if let Some(group) = &v.audio_group {
+            let pick = audios
+                .iter()
+                .filter(|a| a.group_id == *group)
+                .max_by_key(|a| (a.default as u8) * 2 + (a.autoselect as u8));
+            v.audio_url = pick.map(|a| a.url.clone());
+        }
+    }
+
+    Ok(MasterPlaylist { variants, audios })
+}
+
+/// For a master playlist, return the URL of the highest quality variant.
+pub fn best_variant(base: &str, text: &str) -> anyhow::Result<Option<String>> {
+    let master = parse_master(base, text)?;
+    let mut best: Option<(u64, String)> = None;
+    for v in master.variants {
+        if best.as_ref().map(|(b, _)| v.bandwidth > *b).unwrap_or(true) {
+            best = Some((v.bandwidth, v.url));
         }
     }
     Ok(best.map(|(_, u)| u))
@@ -310,6 +411,34 @@ mod tests {
         let m = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nlow/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\nhigh/index.m3u8\n";
         let u = best_variant("https://cdn.x/v/master.m3u8", m).unwrap().unwrap();
         assert_eq!(u, "https://cdn.x/v/high/index.m3u8");
+    }
+
+    #[test]
+    fn parse_master_handles_variants_audio_groups_and_iframes() {
+        let m = concat!(
+            "#EXTM3U\n",
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",LANGUAGE=\"en\",AUTOSELECT=YES,URI=\"audio/en.m3u8\"\n",
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Arabic\",LANGUAGE=\"ar\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio/ar.m3u8\"\n",
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"muxed\",NAME=\"Muxed\"\n",
+            "#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=120000,URI=\"iframes.m3u8\"\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=5200000,AVERAGE-BANDWIDTH=4800000,RESOLUTION=1920x1080,FRAME-RATE=60.000,CODECS=\"avc1.64002a,mp4a.40.2\",AUDIO=\"aud\"\n",
+            "1080p/index.m3u8\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"muxed\"\n",
+            "https://other.cdn/720/index.m3u8\n",
+        );
+        let master = parse_master("https://cdn.x/v/master.m3u8", m).unwrap();
+        assert_eq!(master.audios.len(), 2);
+        assert_eq!(master.variants.len(), 2);
+        assert_eq!(master.variants[0].url, "https://cdn.x/v/1080p/index.m3u8");
+        assert_eq!(master.variants[0].width, 1920);
+        assert_eq!(master.variants[0].height, 1080);
+        assert_eq!(master.variants[0].bandwidth, 5_200_000);
+        assert_eq!(master.variants[0].average_bandwidth, Some(4_800_000));
+        assert_eq!(master.variants[0].frame_rate, Some(60.0));
+        assert_eq!(master.variants[0].audio_url.as_deref(), Some("https://cdn.x/v/audio/ar.m3u8"));
+        assert_eq!(master.variants[1].url, "https://other.cdn/720/index.m3u8");
+        assert_eq!(master.variants[1].height, 720);
+        assert_eq!(master.variants[1].audio_url, None);
     }
 
     #[test]

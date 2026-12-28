@@ -470,6 +470,9 @@ impl DownloadRecord {
     pub fn hls_temp_dir(&self) -> PathBuf {
         self.work_dir().join(format!(".{}.sgparts", self.temp_stem()))
     }
+    pub fn hls_audio_temp_dir(&self) -> PathBuf {
+        self.work_dir().join(format!(".{}.audio.sgparts", self.temp_stem()))
+    }
     pub fn video_part_path(&self) -> PathBuf {
         self.work_dir().join(format!(".{}.video.sgpart", self.temp_stem()))
     }
@@ -505,7 +508,7 @@ impl DownloadRecord {
             // the notes an older version (aria2) kept of what it has
             return vec![self.save_dir.join(format!("{}.aria2", self.file_name))];
         }
-        vec![self.part_path(), self.hls_temp_dir(), self.video_part_path(), self.audio_part_path()]
+        vec![self.part_path(), self.hls_temp_dir(), self.hls_audio_temp_dir(), self.video_part_path(), self.audio_part_path()]
     }
     /// The file name of a part of a video: "name [01-20 → 03-45].mp4"
     /// (a picture is always an MP4 file: it plays everywhere).
