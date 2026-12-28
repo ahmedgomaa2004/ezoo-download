@@ -174,12 +174,27 @@ struct TempMeta(PathBuf);
 
 impl TempMeta {
     fn write(near: &Path, content: &str) -> anyhow::Result<Self> {
+        use std::io::Write;
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let name = near.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "out".into());
-        let path = near.with_file_name(format!(".{name}.{}.{n}.ffmeta", std::process::id()));
-        std::fs::write(&path, content.as_bytes()).context("could not write chapter metadata file")?;
-        Ok(Self(path))
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = near.with_file_name(format!(".{name}.{pid}.{n}.ffmeta"));
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    if let Err(e) = f.write_all(content.as_bytes()) {
+                        drop(f);
+                        let _ = std::fs::remove_file(&path);
+                        return Err(e).context("could not write chapter metadata file");
+                    }
+                    return Ok(Self(path));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).context("could not create chapter metadata file"),
+            }
+        }
+        bail!("could not allocate unique chapter metadata file")
     }
     fn path(&self) -> &Path {
         &self.0
@@ -632,6 +647,24 @@ mod tests {
         let info = String::from_utf8_lossy(&probe.stderr);
         assert!(info.contains("Chapter #0:0"), "{info}");
         assert!(info.contains("Opening") && info.contains("Ending"), "{info}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_meta_uses_create_new_and_cleans_up_on_drop() {
+        let dir = std::env::temp_dir().join(format!("swiftget-tempmeta-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("video.mp4.sgpart");
+        let a = TempMeta::write(&target, ";FFMETADATA1\n").unwrap();
+        let b = TempMeta::write(&target, ";FFMETADATA1\n").unwrap();
+        assert_ne!(a.path(), b.path());
+        let p_a = a.path().to_path_buf();
+        let p_b = b.path().to_path_buf();
+        assert!(p_a.is_file() && p_b.is_file());
+        drop(a);
+        drop(b);
+        assert!(!p_a.exists() && !p_b.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
