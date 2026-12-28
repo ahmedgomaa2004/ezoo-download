@@ -523,8 +523,14 @@ pub(crate) fn open_add_dialog(ctx: &Ctx, url: String, headers: RequestHeaders, n
     d.set_use_login(login.is_some());
     d.set_user(login.as_ref().map(|l| l.0.clone()).unwrap_or_default().into());
     d.set_password(login.map(|l| l.1).unwrap_or_default().into());
+    let has_live_existing = !url.is_empty()
+        && ctx
+            .mgr
+            .find_url(&url)
+            .and_then(|id| ctx.mgr.get(id))
+            .is_some_and(|v| v.status != Status::Completed || v.save_path.exists());
     d.set_warning(
-        if !url.is_empty() && ctx.mgr.find_url(&url).is_some() {
+        if has_live_existing {
             t("This address is already in the download list.")
         } else {
             String::new()
@@ -849,16 +855,49 @@ fn confirm_add(ui: &Ui, start: bool, there: Option<FileThere>) {
     }
     match ctx.mgr.find_url(&url) {
         Some(existing) => {
-            let choice = settings.duplicate_action;
-            if choice == 0 {
-                extra::ask_duplicate(ui, PendingAdd { req, existing });
-            } else {
-                apply_duplicate(ui, PendingAdd { req, existing }, choice);
+            let resolution = match ctx.mgr.get(existing) {
+                Some(v) => decide_duplicate(v.status, v.save_path.exists(), settings.duplicate_action),
+                None => DuplicateResolution::RedownloadStale,
+            };
+            match resolution {
+                DuplicateResolution::RedownloadStale => {
+                    ctx.mgr.remove(existing, false);
+                    finish_add(ui, req);
+                }
+                DuplicateResolution::AskUser => {
+                    extra::ask_duplicate(ui, PendingAdd { req, existing });
+                }
+                DuplicateResolution::ApplyAction(choice) => {
+                    apply_duplicate(ui, PendingAdd { req, existing }, choice);
+                }
             }
         }
         None => {
             finish_add(ui, req);
         }
+    }
+}
+
+/// How to handle adding a URL that already exists in the download list (#85).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DuplicateResolution {
+    /// Existing completed entry's file is missing from disk: drop the stale
+    /// record and re-download cleanly under the original name.
+    RedownloadStale,
+    /// Prompt the user with DuplicateDialog.
+    AskUser,
+    /// Apply the configured duplicate action (1 = numbered, 2 = replace, 3 = show/resume).
+    ApplyAction(u32),
+}
+
+pub(crate) fn decide_duplicate(existing_status: Status, file_exists_on_disk: bool, duplicate_action: u32) -> DuplicateResolution {
+    if existing_status == Status::Completed && !file_exists_on_disk {
+        return DuplicateResolution::RedownloadStale;
+    }
+    if duplicate_action == 0 {
+        DuplicateResolution::AskUser
+    } else {
+        DuplicateResolution::ApplyAction(duplicate_action)
     }
 }
 
@@ -902,7 +941,12 @@ pub(crate) fn apply_duplicate(ui: &Ui, p: PendingAdd, choice: u32) {
             });
         }
         3 => match ui.ctx.mgr.get(p.existing) {
-            Some(v) if v.status == Status::Completed => show_complete(ui, v.id),
+            Some(v) if v.status == Status::Completed && v.save_path.exists() => show_complete(ui, v.id),
+            Some(v) if v.status == Status::Completed => {
+                // Completed file was deleted from disk (#85): drop stale record and re-download.
+                ui.ctx.mgr.remove(v.id, false);
+                finish_add(ui, p.req);
+            }
             Some(v) => {
                 ui.ctx.mgr.start(v.id);
                 open_progress(ui, v.id);
@@ -985,5 +1029,22 @@ mod name_tests {
         assert_eq!(clean_typed_name("Episode: 12|Part*2.mkv", "orig.mp4").as_deref(), Some("Episode 12Part2.mkv"));
         assert_eq!(clean_typed_name("CON", "").as_deref(), Some("_CON"));
         assert_eq!(clean_typed_name(":::   ...", "orig.mp4"), None);
+    }
+
+    #[test]
+    fn stale_completed_duplicate_redownloads_cleanly() {
+        use super::{decide_duplicate, DuplicateResolution};
+        use swiftget_engine::Status;
+        // Completed entry whose file was deleted from disk (#85) always re-downloads cleanly
+        assert_eq!(decide_duplicate(Status::Completed, false, 0), DuplicateResolution::RedownloadStale);
+        assert_eq!(decide_duplicate(Status::Completed, false, 1), DuplicateResolution::RedownloadStale);
+        assert_eq!(decide_duplicate(Status::Completed, false, 3), DuplicateResolution::RedownloadStale);
+        // Completed entry whose file still exists follows configured duplicate action
+        assert_eq!(decide_duplicate(Status::Completed, true, 0), DuplicateResolution::AskUser);
+        assert_eq!(decide_duplicate(Status::Completed, true, 3), DuplicateResolution::ApplyAction(3));
+        // Paused / failed / downloading entries (no final file on disk yet) still prompt or apply action
+        assert_eq!(decide_duplicate(Status::Paused, false, 0), DuplicateResolution::AskUser);
+        assert_eq!(decide_duplicate(Status::Downloading, false, 3), DuplicateResolution::ApplyAction(3));
+        assert_eq!(decide_duplicate(Status::Failed, false, 2), DuplicateResolution::ApplyAction(2));
     }
 }
