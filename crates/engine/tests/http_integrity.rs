@@ -124,7 +124,7 @@ async fn wait_mgr(mgr: &Arc<Manager>, id: u64) -> swiftget_engine::DownloadView 
 async fn wait_paused(mgr: &Arc<Manager>, id: u64) -> swiftget_engine::DownloadView {
     for _ in 0..500 {
         let v = mgr.get(id).unwrap();
-        if v.status == Status::Paused && v.active_connections == 0 && v.segments.iter().all(|s| !s.3) {
+        if v.status == Status::Paused && !mgr.is_task_running(id) && v.active_connections == 0 && v.segments.iter().all(|s| !s.3) {
             return v;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
