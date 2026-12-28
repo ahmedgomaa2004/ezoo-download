@@ -103,7 +103,8 @@ pub(crate) fn wire_add(ui: &Ui) {
     add.on_with_name(|path, name| {
         let p = path.trim();
         let cut = p.rfind(['\\', '/']).map(|i| i + 1).unwrap_or(0);
-        format!("{}{}", &p[..cut], name).into()
+        let clean = strip_forbidden_filename_chars(&name);
+        format!("{}{}", &p[..cut], clean).into()
     });
     {
         let ui = ui.clone();
@@ -707,8 +708,7 @@ fn confirm_add(ui: &Ui, start: bool, there: Option<FileThere>) {
     };
     let name = save_as
         .file_name()
-        .map(|n| with_extension_of(&n.to_string_lossy(), &suggested))
-        .filter(|n| !n.trim().is_empty());
+        .and_then(|n| clean_typed_name(&n.to_string_lossy(), &suggested));
     let dir = save_as.parent().map(Path::to_path_buf).filter(|p| !p.as_os_str().is_empty());
     // a file of that name is in the folder already: the user says what to do
     // (before, a number was put to the name without a word). The file the
@@ -929,6 +929,27 @@ pub(crate) fn show_progress_for_start(ui: &Ui, id: u64) {
     }
 }
 
+/// Strip characters disallowed in Windows file names while editing, keeping
+/// spaces, dots, and Unicode characters intact.
+pub(crate) fn strip_forbidden_filename_chars(name: &str) -> String {
+    name.chars()
+        .filter(|&c| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && (c as u32) >= 32)
+        .collect()
+}
+
+/// Clean a user-typed file name before queuing: remove forbidden characters,
+/// preserve the suggested extension if none was typed, and apply Windows
+/// filename sanitization (`CON`/`NUL`, trailing dots, max length).
+pub(crate) fn clean_typed_name(typed: &str, suggested: &str) -> Option<String> {
+    let stripped = strip_forbidden_filename_chars(typed);
+    let trimmed = stripped.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let with_ext = with_extension_of(trimmed, suggested);
+    Some(filename::sanitize(&with_ext))
+}
+
 #[cfg(test)]
 mod tests {
     use super::expand_pattern;
@@ -944,7 +965,7 @@ mod tests {
 
 #[cfg(test)]
 mod name_tests {
-    use super::with_extension_of;
+    use super::{clean_typed_name, strip_forbidden_filename_chars, with_extension_of};
     #[test]
     fn typed_names_keep_the_extension() {
         assert_eq!(with_extension_of("My video", "Title [1080p].mp4"), "My video.mp4");
@@ -952,5 +973,15 @@ mod name_tests {
         assert_eq!(with_extension_of("Ep. 12 final", "a.rar"), "Ep. 12 final.rar");
         assert_eq!(with_extension_of("setup", ""), "setup");
         assert_eq!(with_extension_of("v1.2", "x.zip"), "v1.2");
+    }
+
+    #[test]
+    fn forbidden_filename_chars_are_stripped() {
+        assert_eq!(strip_forbidden_filename_chars("a<b>c:d\"e/f\\g|h?i*j\x07"), "abcdefghij");
+        assert_eq!(strip_forbidden_filename_chars("الحلقة: الأولى?.mp4"), "الحلقة الأولى.mp4");
+        assert_eq!(clean_typed_name("My: Video?* <HD>", "orig.mp4").as_deref(), Some("My Video HD.mp4"));
+        assert_eq!(clean_typed_name("Episode: 12|Part*2.mkv", "orig.mp4").as_deref(), Some("Episode 12Part2.mkv"));
+        assert_eq!(clean_typed_name("CON", "").as_deref(), Some("_CON"));
+        assert_eq!(clean_typed_name(":::   ...", "orig.mp4"), None);
     }
 }

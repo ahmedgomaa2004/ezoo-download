@@ -1371,11 +1371,11 @@ export component MainWindow inherits ThemedWindow {
                 return accept;
             }
             // the selected downloads' addresses / a copied link to download
-            if (event.modifiers.control && (event.text == "c" || event.text == "C") && root.selected-id >= 0) {
+            if (event.modifiers.control && (event.text == "c" || event.text == "C" || event.text == "ؤ") && root.selected-id >= 0) {
                 root.row-action(root.selected-id, "copy");
                 return accept;
             }
-            if (event.modifiers.control && (event.text == "v" || event.text == "V")) {
+            if (event.modifiers.control && (event.text == "v" || event.text == "V" || event.text == "ر")) {
                 root.add-url();
                 return accept;
             }
@@ -2118,6 +2118,9 @@ export component AddDialog inherits ThemedWindow {
                     }
                     edited(t) => {
                         root.save-as = root.with-name(root.save-as, t);
+                        if (self.text != root.name-of(root.save-as)) {
+                            self.text = root.name-of(root.save-as);
+                        }
                     }
                 }
                 Text {

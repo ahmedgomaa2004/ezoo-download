@@ -842,7 +842,6 @@ fn run() -> anyhow::Result<()> {
     let was_maximized = mgr.settings().main_maximized;
     if !(background && has_tray) {
         main.show()?;
-        winfx::latin_shortcuts(main.window());
         // the menus of Windows in the look of the program from the start
         winmenu::set_dark_menus(main.global::<Theme>().get_dark());
         // the main window: in the middle of the screen (once drawn), and it

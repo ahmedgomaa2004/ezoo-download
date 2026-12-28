@@ -1605,3 +1605,6 @@ msgstr "برنامج Ezoo Download مجاني تمامًا وبدون إعلان
 
 msgid "Hide"
 msgstr "إخفاء"
+
+msgid "Automatically remove completed downloads from this queue"
+msgstr "إزالة التحميلات المكتملة تلقائيًا من هذا الطابور"

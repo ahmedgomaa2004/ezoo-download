@@ -184,6 +184,13 @@ pub struct QueueDef {
     /// open each file when it finishes
     #[serde(default)]
     pub open_when_done: bool,
+    /// automatically remove completed downloads from this queue
+    #[serde(default = "default_true")]
+    pub remove_completed: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl QueueDef {
@@ -197,6 +204,7 @@ impl QueueDef {
             retries: 0,
             after_done: AfterDone::Nothing,
             open_when_done: false,
+            remove_completed: true,
         }
     }
 }
@@ -950,5 +958,17 @@ mod update_policy_tests {
 
         let parsed: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(parsed.update_policy, UpdatePolicy::Manual);
+    }
+
+    #[test]
+    fn queue_remove_completed_defaults_to_true_and_round_trips() {
+        let q = QueueDef::new(MAIN_QUEUE, "Main", 1, None);
+        assert!(q.remove_completed);
+        let legacy: QueueDef = serde_json::from_str(r#"{"id":1,"name":"Main","max_parallel":1,"folder":null}"#).unwrap();
+        assert!(legacy.remove_completed);
+        let mut custom = q.clone();
+        custom.remove_completed = false;
+        let round: QueueDef = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert!(!round.remove_completed);
     }
 }

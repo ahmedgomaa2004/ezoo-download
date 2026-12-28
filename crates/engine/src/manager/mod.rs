@@ -552,6 +552,12 @@ impl Manager {
         inner.dirty = true;
     }
 
+    /// True while a background download task is still active for `id`
+    /// (including briefly while winding down after `pause`).
+    pub fn is_task_running(&self, id: DownloadId) -> bool {
+        self.inner.lock_ok().entries.get(&id).is_some_and(|e| e.task.is_some())
+    }
+
     pub fn start_all(self: &Arc<Self>) {
         {
             let mut inner = self.inner.lock_ok();

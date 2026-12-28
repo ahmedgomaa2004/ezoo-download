@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 use swiftget_engine::config::MAIN_QUEUE;
-use swiftget_engine::{fmt_duration, fmt_size, DownloadKind, DownloadView, Status};
+use swiftget_engine::{fmt_duration, fmt_size, DownloadKind, DownloadView, Settings, Status};
 
 fn row_of(v: &DownloadView, sel: bool) -> DownloadRow {
     let pct = v.progress();
@@ -77,7 +77,7 @@ fn row_of(v: &DownloadView, sel: bool) -> DownloadRow {
 }
 
 /// Does a download belong to the sidebar item that is selected?
-fn in_view(v: &DownloadView, view: &str) -> bool {
+fn in_view(v: &DownloadView, view: &str, settings: &Settings) -> bool {
     match view {
         "all" => true,
         "unfinished" => v.status != Status::Completed,
@@ -90,9 +90,11 @@ fn in_view(v: &DownloadView, view: &str) -> bool {
             } else if let Some(c) = other.strip_prefix("fin:") {
                 v.category == c && v.status == Status::Completed
             } else if let Some(q) = other.strip_prefix("queue:") {
-                // a queue shows what is still to come: a finished download
-                // stays in "All" and "Finished" (as the queue's count says)
-                v.queue.map(|x| x.to_string()).as_deref() == Some(q) && v.status != Status::Completed
+                // a queue shows what is still to come when auto-remove is enabled;
+                // a finished download stays in "All" and "Finished"
+                let qid = q.parse::<u64>().ok();
+                let hide_completed = qid.and_then(|id| settings.queue(id)).map(|d| d.remove_completed).unwrap_or(true);
+                qid.is_some() && v.queue == qid && (!hide_completed || v.status != Status::Completed)
             } else {
                 true
             }
@@ -152,7 +154,7 @@ pub(crate) fn refresh(ui: &Ui) {
 
     let new_rows: Vec<DownloadRow> = views
         .iter()
-        .filter(|v| in_view(v, &view))
+        .filter(|v| in_view(v, &view, &settings))
         .filter(|v| {
             search.is_empty()
                 || v.file_name.to_lowercase().contains(&search)
@@ -216,7 +218,7 @@ pub(crate) fn refresh(ui: &Ui) {
             name: q.name.clone().into(),
             count: views
                 .iter()
-                .filter(|v| v.queue == Some(q.id) && v.status != Status::Completed)
+                .filter(|v| v.queue == Some(q.id) && (!q.remove_completed || v.status != Status::Completed))
                 .count() as i32,
             running: views.iter().any(|v| v.queue == Some(q.id) && v.status.is_running()),
         })
