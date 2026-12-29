@@ -191,7 +191,6 @@ pub(crate) fn refresh(ui: &Ui) {
             SharedString::new()
         }
     };
-    let builtin: Vec<String> = settings.categories.iter().filter(|c| c.builtin).map(|c| c.name.clone()).collect();
     let cat_rows: Vec<CatRow> = settings
         .category_names()
         .into_iter()
@@ -201,7 +200,8 @@ pub(crate) fn refresh(ui: &Ui) {
             count: count(&|v| v.category == name),
             unfinished: count(&|v| v.category == name && v.status != Status::Completed),
             finished: count(&|v| v.category == name && v.status == Status::Completed),
-            builtin: name == "General" || builtin.contains(&name),
+            // Only the catch-all "General" category cannot be deleted (issue #56)
+            builtin: name == "General",
             name: name.into(),
         })
         .collect();

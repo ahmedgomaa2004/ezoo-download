@@ -218,7 +218,7 @@ pub struct CategoryDef {
     /// files from these sites go here too ("*.example.com" allowed)
     #[serde(default)]
     pub sites: Vec<String>,
-    /// shipped with the app (can't be deleted, only edited)
+    /// shipped with the app (name is translated/fixed in Properties, can be deleted)
     #[serde(default)]
     pub builtin: bool,
 }
@@ -376,6 +376,10 @@ pub struct Settings {
     // ---- v4: everything of the classic Options window
     /// sidebar categories (General is implicit, always last)
     pub categories: Vec<CategoryDef>,
+    /// true once the user deleted a category, so deleting all non-General
+    /// categories is preserved on restart instead of re-populating defaults
+    #[serde(default)]
+    pub categories_customized: bool,
     /// start downloading links copied to the clipboard without asking
     pub auto_start_clipboard: bool,
     /// double click on a download: 0 open file / progress, 1 properties
@@ -529,6 +533,7 @@ impl Default for Settings {
             autostart_set: false,
             queues: vec![QueueDef::new(MAIN_QUEUE, "Main download queue", 1, None)],
             categories: default_categories(),
+            categories_customized: false,
             auto_start_clipboard: false,
             double_click: 0,
             limiter_on_startup: false,
@@ -641,7 +646,7 @@ impl Settings {
         if !s.queues.iter().any(|q| q.id == MAIN_QUEUE) {
             s.queues.insert(0, QueueDef::new(MAIN_QUEUE, "Main download queue", 1, None));
         }
-        if s.categories.is_empty() {
+        if s.categories.is_empty() && !s.categories_customized {
             s.categories = default_categories();
         }
         if s.columns.is_empty() {
@@ -682,6 +687,22 @@ impl Settings {
         let mut v: Vec<String> = self.categories.iter().map(|c| c.name.clone()).collect();
         v.push("General".into());
         v
+    }
+
+    /// Delete any category (including default categories) except the implicit
+    /// `"General"` catch-all. Returns `true` if the category existed and was removed.
+    pub fn delete_category(&mut self, name: &str) -> bool {
+        if name == "General" {
+            return false;
+        }
+        let before = self.categories.len();
+        self.categories.retain(|c| c.name != name);
+        if self.categories.len() == before {
+            return false;
+        }
+        self.category_dirs.remove(name);
+        self.categories_customized = true;
+        true
     }
 
     /// Connections allowed for this address (server exceptions).
@@ -770,15 +791,17 @@ impl Settings {
         self.min_split_kb.max(32) * 1024
     }
 
-    /// Folder for a new download of the given category. "General"
-    /// files go straight into the download folder.
+    /// Folder for a new download of the given category. "General" (or a
+    /// category the user deleted) goes straight into the download folder.
     /// (A folder set in the category's properties wins.)
     pub fn dir_for(&self, category: &str) -> PathBuf {
-        if let Some(p) = self.category_dirs.get(category).filter(|p| !p.as_os_str().is_empty()) {
+        let active = category == "General" || self.categories.iter().any(|c| c.name == category);
+        let effective = if active { category } else { "General" };
+        if let Some(p) = self.category_dirs.get(effective).filter(|p| !p.as_os_str().is_empty()) {
             return p.clone();
         }
-        if self.category_folders && category != "General" {
-            self.download_dir.join(category)
+        if self.category_folders && effective != "General" {
+            self.download_dir.join(effective)
         } else {
             self.download_dir.clone()
         }
@@ -887,6 +910,40 @@ mod tests {
         s.server_limits.push(ServerLimit { host: "slow.example.com".into(), connections: 2 });
         assert_eq!(s.connections_for("https://a.slow.example.com/x", 32), 2);
         assert_eq!(s.connections_for("https://fast.example.com/x", 32), 32);
+    }
+
+    #[test]
+    fn delete_default_categories_persists_across_load_and_blocks_general() {
+        let dir = std::env::temp_dir().join(format!("ezoo-cat-del-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+
+        let mut s = Settings::default();
+        s.download_dir = dir.join("dl");
+        assert!(!s.delete_category("General"));
+        assert!(!s.delete_category("NonExistent"));
+        assert_eq!(s.dir_for("Video"), s.download_dir.join("Video"));
+
+        // Delete every default category one by one (issue #56)
+        let defaults: Vec<String> = s.categories.iter().map(|c| c.name.clone()).collect();
+        for name in defaults {
+            assert!(s.delete_category(&name), "should delete default category {name}");
+        }
+        assert!(s.categories.is_empty());
+        assert!(s.categories_customized);
+        assert_eq!(s.category_names(), vec!["General".to_string()]);
+        assert_eq!(s.category_of("movie.mp4", "https://example.com/movie.mp4"), "General");
+        assert_eq!(s.dir_for("Video"), s.download_dir);
+
+        // Saving and reloading must NOT resurrect deleted default categories
+        s.save(&file).unwrap();
+        let loaded = Settings::load(&file);
+        assert!(loaded.categories.is_empty(), "deleted defaults must not reappear on reload");
+        assert!(loaded.categories_customized);
+        assert_eq!(loaded.category_names(), vec!["General".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

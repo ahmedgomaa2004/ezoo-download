@@ -279,6 +279,7 @@ const AR: &[(&str, &str)] = &[
     ("No videos were found at this address.", "لم يتم العثور على فيديوهات في هذا الرابط."),
     ("Could not get the list: {}", "تعذّر جلب القائمة: {}"),
     ("Check the videos you want first", "حدّد الفيديوهات التي تريدها أولاً"),
+    ("All selected videos were already downloaded.", "جميع الفيديوهات المحددة تم تحميلها بالفعل."),
     ("Choose where to save the videos", "اختر مكان حفظ الفيديوهات"),
     ("{} of {} videos checked", "{} من {} فيديو محدد"),
     ("{} videos", "{} فيديو"),

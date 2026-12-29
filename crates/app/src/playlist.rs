@@ -163,6 +163,64 @@ fn parse_shown_size(s: &str) -> Option<u64> {
     Some((n * mult) as u64)
 }
 
+/// 1-based file/display number for the item at 0-based `pos` in a playlist of
+/// `total` videos. When `oldest_first` is enabled, the last video gets `1` and
+/// the first video gets `total` (issue #67).
+fn playlist_item_number(pos: usize, total: usize, oldest_first: bool) -> usize {
+    if oldest_first && pos < total {
+        total - pos
+    } else {
+        pos + 1
+    }
+}
+
+/// Update the `#` column of every row in the playlist preview to reflect
+/// whether "Oldest first" numbering is enabled.
+fn update_row_numbers(rows: &VecModel<LinkRow>, oldest_first: bool) {
+    let total = rows.row_count();
+    for i in 0..total {
+        if let Some(mut r) = rows.row_data(i) {
+            let num = playlist_item_number(i, total, oldest_first).to_string();
+            if r.text.as_str() != num {
+                r.text = num.into();
+                rows.set_row_data(i, r);
+            }
+        }
+    }
+}
+
+/// Normalize a video URL for duplicate detection when re-downloading a
+/// playlist later: YouTube URLs with different query parameters or host forms
+/// (`youtu.be/ID`, `youtube.com/watch?v=ID&list=...`, `/shorts/ID`, `/live/ID`,
+/// `/embed/ID`) resolve to the same canonical key `"yt:<id>"`.
+fn canonical_video_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(u) = url::Url::parse(trimmed) {
+        if let Some(host) = u.host_str().map(str::to_ascii_lowercase) {
+            let is_yt = host == "youtube.com" || host.ends_with(".youtube.com");
+            let is_short = host == "youtu.be" || host.ends_with(".youtu.be");
+            if is_short {
+                if let Some(id) = u.path_segments().and_then(|mut s| s.next()).filter(|s| !s.is_empty()) {
+                    return format!("yt:{id}");
+                }
+            } else if is_yt {
+                if u.path() == "/watch" {
+                    if let Some((_, id)) = u.query_pairs().find(|(k, v)| k == "v" && !v.is_empty()) {
+                        return format!("yt:{id}");
+                    }
+                }
+                let mut segs = u.path_segments().into_iter().flatten();
+                if let (Some(kind), Some(id)) = (segs.next(), segs.next()) {
+                    if matches!(kind, "shorts" | "embed" | "live" | "v") && !id.is_empty() {
+                        return format!("yt:{id}");
+                    }
+                }
+            }
+        }
+    }
+    trimmed.split('#').next().unwrap_or(trimmed).trim_end_matches('/').to_string()
+}
+
 pub(crate) fn wire(ui: &Ui) {
     let Some(d) = ui.playlist.upgrade() else { return };
     let rows = ui.playlist_rows.clone();
@@ -181,9 +239,10 @@ pub(crate) fn wire(ui: &Ui) {
             d.set_busy(true);
             d.set_status(t("Getting the list of videos… (a few seconds)").into());
             let w2 = d.as_weak();
-            let base = mgr.settings().dir_for("Video");
+            let s = mgr.settings();
+            let base = s.dir_for(&s.category_of("video.mp4", ""));
             // the names in the program's language (when the site has them)
-            let lang = crate::i18n::effective(&mgr.settings().language).to_string();
+            let lang = crate::i18n::effective(&s.language).to_string();
             std::thread::spawn(move || {
                 let result = swiftget_engine::ytdlp::playlist(&url, &lang);
                 let _ = slint::invoke_from_event_loop(move || {
@@ -194,6 +253,8 @@ pub(crate) fn wire(ui: &Ui) {
                             d.set_status(t("No videos were found at this address.").into());
                         }
                         Ok(p) => {
+                            let oldest_first = d.get_oldest_first();
+                            let total = p.entries.len();
                             let list: Vec<LinkRow> = p
                                 .entries
                                 .iter()
@@ -204,7 +265,7 @@ pub(crate) fn wire(ui: &Ui) {
                                     rtl: crate::i18n::rtl_text(&e.title),
                                     kind: "video".into(),
                                     ext: fmt_len(e.duration).into(),
-                                    text: format!("{}", i + 1).into(),
+                                    text: playlist_item_number(i, total, oldest_first).to_string().into(),
                                     url: e.url.clone().into(),
                                     size: SharedString::new(),
                                 })
@@ -231,6 +292,14 @@ pub(crate) fn wire(ui: &Ui) {
         d.on_quality_changed(move || {
             if let Some(d) = w.upgrade() {
                 show_sizes(&d, &rows);
+            }
+        });
+    }
+    {
+        let (w, rows) = (d.as_weak(), rows.clone());
+        d.on_oldest_first_changed(move || {
+            if let Some(d) = w.upgrade() {
+                update_row_numbers(&rows, d.get_oldest_first());
             }
         });
     }
@@ -273,8 +342,11 @@ pub(crate) fn wire(ui: &Ui) {
         let ui = ui.clone();
         d.on_download(move || {
             let Some(d) = ui.playlist.upgrade() else { return };
-            let chosen: Vec<LinkRow> =
-                (0..ui.playlist_rows.row_count()).filter_map(|i| ui.playlist_rows.row_data(i)).filter(|r| r.checked).collect();
+            let total = ui.playlist_rows.row_count();
+            let chosen: Vec<(usize, LinkRow)> = (0..total)
+                .filter_map(|i| ui.playlist_rows.row_data(i).map(|r| (i, r)))
+                .filter(|(_, r)| r.checked)
+                .collect();
             if chosen.is_empty() {
                 d.set_message(t("Check the videos you want first").into());
                 return;
@@ -282,6 +354,32 @@ pub(crate) fn wire(ui: &Ui) {
             let folder = d.get_folder().trim().to_string();
             if folder.is_empty() {
                 d.set_message(t("Choose where to save the videos").into());
+                return;
+            }
+            // videos of this list already downloaded (the list asked for
+            // again a month later): only the new ones are added; filter before
+            // creating a queue so re-running an already-complete playlist never
+            // leaves an empty orphan queue
+            let had: std::collections::HashSet<String> = ui
+                .ctx
+                .mgr
+                .snapshot()
+                .into_iter()
+                .filter(|v| v.status == swiftget_engine::Status::Completed && v.save_path.is_file())
+                .flat_map(|v| [v.source_key.is_some().then_some(v.parent_page).flatten(), Some(v.url)].into_iter().flatten())
+                .map(|u| canonical_video_key(&u))
+                .collect();
+            let mut to_add: Vec<(usize, LinkRow)> = Vec::with_capacity(chosen.len());
+            let mut skipped = 0usize;
+            for (pos, r) in chosen {
+                if had.contains(&canonical_video_key(r.url.as_str())) {
+                    skipped += 1;
+                } else {
+                    to_add.push((pos, r));
+                }
+            }
+            if to_add.is_empty() {
+                d.set_message(t("All selected videos were already downloaded.").into());
                 return;
             }
             let folder = PathBuf::from(folder);
@@ -314,30 +412,14 @@ pub(crate) fn wire(ui: &Ui) {
                     let _ = ui.ctx.mgr.set_settings(s);
                 }
             }
-            let total = ui.playlist_rows.row_count();
             let width = total.to_string().len().max(2);
             let group = Some(ui.ctx.mgr.new_group());
-            // videos of this list already downloaded (the list asked for
-            // again a month later): only the new ones are added
-            let had: Vec<String> = ui
-                .ctx
-                .mgr
-                .snapshot()
-                .into_iter()
-                .filter(|v| v.status == swiftget_engine::Status::Completed && v.save_path.is_file())
-                .flat_map(|v| [v.source_key.is_some().then_some(v.parent_page).flatten(), Some(v.url)].into_iter().flatten())
-                .collect();
-            let mut skipped = 0;
-            for r in &chosen {
-                if had.iter().any(|u| u == r.url.as_str()) {
-                    skipped += 1;
-                    continue;
-                }
+            let oldest_first = d.get_oldest_first();
+            for (pos, r) in &to_add {
                 let mut file = filename::sanitize(r.name.trim_start_matches('\u{200F}'));
                 if d.get_numbered() {
-                    let n: usize = r.text.parse().unwrap_or(0);
                     // "Oldest first": the list's last video is number 1
-                    let n = if d.get_oldest_first() && n >= 1 && n <= total { total + 1 - n } else { n };
+                    let n = playlist_item_number(*pos, total, oldest_first);
                     file = format!("{n:0width$} - {file}");
                 }
                 ui.ctx.mgr.add(NewDownload {
@@ -376,5 +458,31 @@ pub(crate) fn wire(ui: &Ui) {
                 let _ = d.hide();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playlist_numbering_normal_and_oldest_first() {
+        assert_eq!(playlist_item_number(0, 5, false), 1);
+        assert_eq!(playlist_item_number(4, 5, false), 5);
+        assert_eq!(playlist_item_number(0, 5, true), 5);
+        assert_eq!(playlist_item_number(1, 5, true), 4);
+        assert_eq!(playlist_item_number(4, 5, true), 1);
+    }
+
+    #[test]
+    fn canonical_video_key_matches_youtube_variants() {
+        let k = canonical_video_key("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        assert_eq!(k, "yt:dQw4w9WgXcQ");
+        assert_eq!(canonical_video_key("https://m.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123&index=4"), k);
+        assert_eq!(canonical_video_key("https://youtu.be/dQw4w9WgXcQ?si=abc"), k);
+        assert_eq!(canonical_video_key("https://www.youtube.com/shorts/dQw4w9WgXcQ"), k);
+        assert_eq!(canonical_video_key("https://www.youtube.com/embed/dQw4w9WgXcQ?t=10"), k);
+        assert_eq!(canonical_video_key("https://www.youtube.com/live/dQw4w9WgXcQ"), k);
+        assert_eq!(canonical_video_key("https://vimeo.com/12345/#t=5s"), "https://vimeo.com/12345");
     }
 }
