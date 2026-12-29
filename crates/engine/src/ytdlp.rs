@@ -790,7 +790,7 @@ fn resolve_args(page_url: &str, cookie_file: Option<&Path>, referer: Option<&str
 /// (WinError 448); none at all when ours can't be made.
 fn cache_args() -> Vec<std::ffi::OsString> {
     let dir = crate::tools::work_dir().and_then(|t| t.parent().map(|d| d.join("yt-dlp-cache")));
-    match dir.filter(|d| std::fs::create_dir_all(d).is_ok()) {
+    match dir.filter(|d| !crate::tools::path_has_reparse_point(d) && std::fs::create_dir_all(d).is_ok() && crate::tools::is_safe_child_dir(d)) {
         Some(d) => vec!["--cache-dir".into(), d.into_os_string()],
         None => vec!["--no-cache-dir".into()],
     }
@@ -837,11 +837,19 @@ fn cookie_file(cookies: &[BrowserCookie]) -> anyhow::Result<std::path::PathBuf> 
     bail!("could not make a cookie file")
 }
 
-/// yt-dlp, started so that its own temporary files go to our folder: on
-/// some computers the Windows temporary folder is on a drive Windows does
-/// not let programs walk through ("WinError 448 ... untrusted mount point").
+/// yt-dlp, started with our own temporary folder and a sanitized `PATH`:
+/// under Windows RedirectionGuard (e.g. inherited from an installer), walking
+/// user-created NTFS junctions on `PATH` or `%TEMP%` makes Python's `shutil.which`
+/// crash with "[WinError 448] untrusted mount point" (issue #5).
 fn ytdlp_command(tool: &Path) -> Command {
     let mut cmd = crate::tools::ytdlp_base_command(tool);
+    let mut extra_dirs = crate::tools::tool_dirs();
+    if let Some(parent) = tool.parent() {
+        extra_dirs.insert(0, parent.to_path_buf());
+    }
+    if let Some(path) = crate::tools::sanitized_path_for_child(&extra_dirs) {
+        cmd.env("PATH", path);
+    }
     if let Some(dir) = crate::tools::work_dir() {
         cmd.env("TEMP", &dir).env("TMP", &dir).current_dir(&dir);
     }
@@ -1755,5 +1763,25 @@ mod tests {
         }));
         assert_eq!(full.chapters.len(), 1);
         assert_eq!(full.chapters[0].title, "Start");
+    }
+
+    #[test]
+    fn ytdlp_command_sets_sanitized_path() {
+        let dir = std::env::temp_dir().join(format!("ezoo-ytdlp-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = dir.join("yt-dlp.exe");
+        let cmd = super::ytdlp_command(&tool);
+        let path_val = cmd
+            .get_envs()
+            .find_map(|(k, v)| (k == std::ffi::OsStr::new("PATH")).then_some(v))
+            .flatten()
+            .expect("ytdlp_command must explicitly set PATH");
+        let entries: Vec<PathBuf> = std::env::split_paths(path_val).collect();
+        assert!(entries.contains(&dir), "expected tool parent dir in PATH: {entries:?}");
+        for entry in &entries {
+            assert!(!crate::tools::path_has_reparse_point(entry), "reparse point leaked into PATH: {entry:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

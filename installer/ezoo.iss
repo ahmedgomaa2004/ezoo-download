@@ -27,6 +27,13 @@ DefaultDirName={localappdata}\Programs\Ezoo Download
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
+; Per-user installer (no elevation boundary). Inno Setup 6.7+ enables Windows
+; RedirectionGuard by default, which is inherited by EzooDownload.exe launched
+; from [Run] and causes WinError 448 when yt-dlp or downloads traverse
+; user-created NTFS junctions (issue #5).
+#if VER >= 0x06070000
+RedirectionGuard=no
+#endif
 OutputDir=..\dist
 #ifdef Legacy
 ; the build for Windows 7 / 8 / 8.1 (tools/legacy): one 32-bit program for

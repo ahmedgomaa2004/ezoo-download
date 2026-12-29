@@ -42,11 +42,104 @@ pub fn tool_dirs() -> Vec<PathBuf> {
     v
 }
 
-/// A folder of ours for the helpers' temporary files.
+/// True when `path` or any ancestor directory on Windows is an NTFS reparse
+/// point (junction/symlink/mount point) or fails traversal with
+/// `ERROR_UNTRUSTED_MOUNT_POINT` (WinError 448). Under Windows RedirectionGuard
+/// (e.g. inherited from an installer or sandboxed parent), helper processes
+/// like yt-dlp fail with WinError 448 when walking any user-created junction.
+#[cfg(windows)]
+pub(crate) fn path_has_reparse_point(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const ERROR_UNTRUSTED_MOUNT_POINT: i32 = 448;
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
+            break;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 => return true,
+            Err(err) if err.raw_os_error() == Some(ERROR_UNTRUSTED_MOUNT_POINT) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+pub(crate) fn path_has_reparse_point(_path: &Path) -> bool {
+    false
+}
+
+/// True when `dir` exists, is a directory, and can be traversed without
+/// crossing any Windows reparse point / untrusted mount point.
+pub(crate) fn is_safe_child_dir(dir: &Path) -> bool {
+    !dir.as_os_str().is_empty()
+        && !path_has_reparse_point(dir)
+        && std::fs::metadata(dir).map(|m| m.is_dir()).unwrap_or(false)
+}
+
+fn dedup_path_key(dir: &Path) -> std::ffi::OsString {
+    #[cfg(windows)]
+    {
+        let s = dir.to_string_lossy();
+        let trimmed = if s.len() > 3 { s.trim_end_matches(['\\', '/']) } else { s.as_ref() };
+        std::ffi::OsString::from(trimmed.to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        dir.as_os_str().to_os_string()
+    }
+}
+
+/// Build a sanitized `PATH` value for helper child processes (`yt-dlp`, etc.):
+/// prepends safe `extra_dirs`, keeps existing non-reparse directories from
+/// `raw_path`, drops missing or junction/reparse-point entries (preventing
+/// Python's `shutil.which` from crashing with WinError 448), and deduplicates.
+pub(crate) fn sanitize_path_value(extra_dirs: &[PathBuf], raw_path: Option<&std::ffi::OsStr>) -> Option<std::ffi::OsString> {
+    let mut seen = std::collections::HashSet::new();
+    let mut kept = Vec::new();
+    let mut push_safe = |dir: PathBuf| {
+        if !is_safe_child_dir(&dir) {
+            return;
+        }
+        if seen.insert(dedup_path_key(&dir)) {
+            kept.push(dir);
+        }
+    };
+    for dir in extra_dirs {
+        push_safe(dir.clone());
+    }
+    if let Some(raw) = raw_path {
+        for dir in std::env::split_paths(raw) {
+            push_safe(dir);
+        }
+    }
+    std::env::join_paths(kept).ok()
+}
+
+pub(crate) fn sanitized_path_for_child(extra_dirs: &[PathBuf]) -> Option<std::ffi::OsString> {
+    sanitize_path_value(extra_dirs, std::env::var_os("PATH").as_deref())
+}
+
+/// A folder of ours for the helpers' temporary files (guaranteed traversable
+/// without reparse points, falling back cleanly if `%APPDATA%` is junctioned).
 pub fn work_dir() -> Option<PathBuf> {
-    let dir = directories::ProjectDirs::from("com", "Ezoo", "EzooDownload")?.data_dir().join("tmp");
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir)
+    if let Some(p) = directories::ProjectDirs::from("com", "Ezoo", "EzooDownload") {
+        let dir = p.data_dir().join("tmp");
+        if !path_has_reparse_point(&dir) && std::fs::create_dir_all(&dir).is_ok() && is_safe_child_dir(&dir) {
+            return Some(dir);
+        }
+    }
+    let fallbacks = [
+        std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("tmp"))),
+        Some(std::env::temp_dir().join("ezoo-download-tmp")),
+    ];
+    for dir in fallbacks.into_iter().flatten() {
+        if !path_has_reparse_point(&dir) && std::fs::create_dir_all(&dir).is_ok() && is_safe_child_dir(&dir) && can_write(&dir) {
+            return Some(dir);
+        }
+    }
+    None
 }
 
 /// A tool shipped with the app (not one somewhere on PATH).
@@ -331,6 +424,13 @@ async fn yt_dlp(client: &reqwest::Client, data_dir: &Path) {
     let Some(tool) = bundled("yt-dlp") else { return };
     let ok = tokio::task::spawn_blocking(move || {
         let mut cmd = ytdlp_base_command(&tool);
+        let mut extra_dirs = tool_dirs();
+        if let Some(parent) = tool.parent() {
+            extra_dirs.insert(0, parent.to_path_buf());
+        }
+        if let Some(path) = sanitized_path_for_child(&extra_dirs) {
+            cmd.env("PATH", path);
+        }
         if let Some(dir) = work_dir() {
             cmd.env("TEMP", &dir).env("TMP", &dir).current_dir(&dir);
         }
@@ -422,20 +522,32 @@ fn installed_js_runtime() -> Option<(&'static str, PathBuf)> {
     if cfg!(feature = "legacy") {
         return None;
     }
-    let path: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    let path: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).filter(|d| is_safe_child_dir(d)).collect())
+        .unwrap_or_default();
     let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
     let mut deno_dirs = path.clone();
     if let Some(h) = &home {
-        deno_dirs.push(h.join(".deno").join("bin"));
+        let d = h.join(".deno").join("bin");
+        if is_safe_child_dir(&d) {
+            deno_dirs.push(d);
+        }
     }
-    if let Some(p) = deno_dirs.iter().map(|d| d.join(exe("deno"))).find(|p| p.is_file()) {
+    if let Some(p) = deno_dirs.iter().map(|d| d.join(exe("deno"))).find(|p| !path_has_reparse_point(p) && p.is_file()) {
         return Some(("deno", p));
     }
     let mut node_dirs = path;
     if let Some(pf) = std::env::var_os("ProgramFiles") {
-        node_dirs.push(PathBuf::from(pf).join("nodejs"));
+        let d = PathBuf::from(pf).join("nodejs");
+        if is_safe_child_dir(&d) {
+            node_dirs.push(d);
+        }
     }
-    node_dirs.iter().map(|d| d.join(exe("node"))).find(|p| p.is_file()).map(|p| ("node", p))
+    node_dirs
+        .iter()
+        .map(|d| d.join(exe("node")))
+        .find(|p| !path_has_reparse_point(p) && p.is_file())
+        .map(|p| ("node", p))
 }
 
 /// The SHA-256 of the ffmpeg.exe that GitHub built together with this very
@@ -519,5 +631,63 @@ mod tests {
         replace(&new, &target).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"fresh");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_path_drops_missing_and_deduplicates() {
+        let root = std::env::temp_dir().join(format!("ezoo-path-san-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let a = root.join("a");
+        let b = root.join("b");
+        let missing = root.join("missing");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+
+        let raw = std::env::join_paths([&a, &missing, &b, &a]).unwrap();
+        let out = sanitize_path_value(std::slice::from_ref(&b), Some(&raw)).unwrap();
+        let dirs: Vec<PathBuf> = std::env::split_paths(&out).collect();
+        assert_eq!(dirs, vec![b.clone(), a.clone()]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sanitize_path_drops_ntfs_junction_and_descendants() {
+        struct Guard(PathBuf, PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir(&self.1);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::env::temp_dir().join(format!("ezoo-junction-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let normal = root.join("normal");
+        let target = root.join("target");
+        let target_sub = target.join("bin");
+        let junction = root.join("junction");
+        std::fs::create_dir_all(&normal).unwrap();
+        std::fs::create_dir_all(&target_sub).unwrap();
+        let _guard = Guard(root.clone(), junction.clone());
+
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .status()
+            .expect("spawn cmd mklink /J");
+        assert!(status.success(), "mklink /J failed");
+
+        let junction_sub = junction.join("bin");
+        assert!(!path_has_reparse_point(&normal));
+        assert!(!path_has_reparse_point(&target_sub));
+        assert!(path_has_reparse_point(&junction));
+        assert!(path_has_reparse_point(&junction_sub));
+
+        let raw = std::env::join_paths([&normal, &junction, &junction_sub, &target_sub]).unwrap();
+        let out = sanitize_path_value(&[junction.clone()], Some(&raw)).unwrap();
+        let dirs: Vec<PathBuf> = std::env::split_paths(&out).collect();
+        assert_eq!(dirs, vec![normal, target_sub]);
     }
 }
