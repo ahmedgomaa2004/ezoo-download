@@ -123,16 +123,19 @@ fn save_category(ui: &Ui) {
 
 pub(crate) fn delete_category(ui: &Ui, name: &str) {
     let mut s = ui.ctx.mgr.settings();
-    let Some(c) = s.categories.iter().find(|c| c.name == name) else { return };
-    if c.builtin || name == "General" {
+    if name == "General" {
         message(&t("This category comes with Ezoo Download and can't be deleted (you can change its file types in Properties)."));
+        return;
+    }
+    if !s.categories.iter().any(|c| c.name == name) {
         return;
     }
     if !ask(&tf("Delete the category “{}”?\nIts files stay where they are and move to their file type's category.", &[&name])) {
         return;
     }
-    s.categories.retain(|c| c.name != name);
-    s.category_dirs.remove(name);
+    if !s.delete_category(name) {
+        return;
+    }
     let _ = ui.ctx.mgr.set_settings(s);
     ui.ctx.mgr.recategorize();
     if let Some(m) = ui.ctx.main.upgrade() {

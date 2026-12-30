@@ -816,14 +816,27 @@ fn playlist_args(url: &str, cookie_file: Option<&Path>, lang: &str) -> Vec<std::
     a
 }
 
+/// Choose a safe, non-reparse temporary directory for browser cookie files.
+/// Never falls back to a junctioned/reparse-point `%TEMP%` that could fail
+/// with WinError 448 under Windows RedirectionGuard.
+fn safe_cookie_dir(work_dir: Option<PathBuf>, fallback_temp: PathBuf) -> anyhow::Result<PathBuf> {
+    if let Some(dir) = work_dir.filter(|d| crate::tools::is_safe_child_dir(d)) {
+        return Ok(dir);
+    }
+    if crate::tools::is_safe_child_dir(&fallback_temp) {
+        return Ok(fallback_temp);
+    }
+    bail!("could not find a safe temporary folder for cookies")
+}
+
 /// A new, private file for the browser's cookies (never one that exists).
 fn cookie_file(cookies: &[BrowserCookie]) -> anyhow::Result<std::path::PathBuf> {
     use std::io::Write;
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let base = safe_cookie_dir(crate::tools::work_dir(), std::env::temp_dir())?;
     for _ in 0..5 {
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let base = crate::tools::work_dir().unwrap_or_else(std::env::temp_dir);
         let path = base.join(format!("ezoo-cookies-{}-{nanos:x}-{n}.txt", std::process::id()));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut f) => {
@@ -1783,5 +1796,51 @@ mod tests {
             assert!(!crate::tools::path_has_reparse_point(entry), "reparse point leaked into PATH: {entry:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_cookie_dir_prefers_work_dir_and_rejects_missing_fallback() {
+        let root = std::env::temp_dir().join(format!("ezoo-cookie-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("work");
+        let fb = root.join("fallback");
+        let missing = root.join("missing");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&fb).unwrap();
+
+        assert_eq!(super::safe_cookie_dir(Some(work.clone()), fb.clone()).unwrap(), work);
+        assert_eq!(super::safe_cookie_dir(None, fb.clone()).unwrap(), fb);
+        assert!(super::safe_cookie_dir(None, missing).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn safe_cookie_dir_rejects_junction_fallback() {
+        struct Guard(PathBuf, PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir(&self.1);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::env::temp_dir().join(format!("ezoo-cookie-junc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let target = root.join("target");
+        let junction = root.join("junction");
+        std::fs::create_dir_all(&target).unwrap();
+        let _guard = Guard(root.clone(), junction.clone());
+
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .status()
+            .expect("spawn cmd mklink /J");
+        assert!(status.success(), "mklink /J failed");
+
+        assert!(super::safe_cookie_dir(None, junction.clone()).is_err());
+        assert_eq!(super::safe_cookie_dir(Some(junction), target.clone()).unwrap(), target);
     }
 }

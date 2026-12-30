@@ -816,7 +816,7 @@ pub(crate) fn handle_api(ui: &Ui, event: api::ApiEvent) {
         api::ApiEvent::Subtitles(ask, answer) => {
             // into the folder of the videos, named after the video
             let s = ui.ctx.mgr.settings();
-            let dir = s.dir_for("Video");
+            let dir = s.dir_for(&s.category_of("video.mp4", ""));
             let title = if ask.title.trim().is_empty() { "subtitles".to_string() } else { ask.title.trim().chars().take(150).collect() };
             let srt = ask.format != "vtt";
             std::thread::spawn(move || {

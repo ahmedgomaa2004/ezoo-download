@@ -373,6 +373,12 @@ pub(crate) fn wire_complete(ui: &Ui) {
                 button: slint::platform::PointerEventButton::Left,
             });
             d.window().dispatch_event(slint::platform::WindowEvent::PointerExited);
+            // moved away (dropped in a folder of the same drive): refresh the list
+            // and close this dialog so Open / Open folder don't point to a gone path
+            if !v.save_path.exists() {
+                refresh(&ui);
+                close_complete(&ui);
+            }
         });
     }
 }

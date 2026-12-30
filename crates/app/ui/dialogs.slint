@@ -3446,6 +3446,7 @@ export component PlaylistDialog inherits ThemedWindow {
     // the width of the "Video" column (its edge in the header is dragged)
     in-out property <length> name-w: 380px;
     callback quality-changed();
+    callback oldest-first-changed();
     callback fetch();
     callback toggle(int);
     callback check-all(bool);
@@ -3689,6 +3690,9 @@ export component PlaylistDialog inherits ThemedWindow {
             if root.numbered: CheckBox {
                 text: @tr("Oldest first");
                 checked <=> root.oldest-first;
+                toggled => {
+                    root.oldest-first-changed();
+                }
             }
             CheckBox {
                 text: @tr("Start now");
