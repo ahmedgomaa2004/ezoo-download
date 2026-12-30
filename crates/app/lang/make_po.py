@@ -1,4 +1,4 @@
-"""Rebuild lang/<code>/LC_MESSAGES/swiftget.po from the @tr("...") texts in ui/*.slint.
+"""Rebuild lang/<code>/LC_MESSAGES/swiftget.po from the @tr("...") texts in ui/**/*.slint.
 
 Arabic comes from ar_ui.py, the other languages from ui/<code>.json
 (English text -> translation, written the way the .slint files write it).
@@ -9,9 +9,21 @@ here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
 from ar_ui import AR
 
+ui_dir = os.path.join(here, "..", "ui")
+dialogs_dir = os.path.join(ui_dir, "dialogs")
+slint_files = [
+    os.path.join(ui_dir, "common.slint"),
+    os.path.join(ui_dir, "app.slint"),
+    os.path.join(ui_dir, "dialogs.slint"),
+]
+if os.path.isdir(dialogs_dir):
+    for name in sorted(os.listdir(dialogs_dir)):
+        if name.endswith(".slint"):
+            slint_files.append(os.path.join(dialogs_dir, name))
+
 texts = []
-for f in ["common.slint", "app.slint", "dialogs.slint"]:
-    src = open(os.path.join(here, "..", "ui", f), encoding="utf-8").read()
+for path_in in slint_files:
+    src = open(path_in, encoding="utf-8").read()
     for m in re.finditer(r'@tr\("((?:[^"\\]|\\.)*)"', src):
         if m.group(1) not in texts:
             texts.append(m.group(1))
