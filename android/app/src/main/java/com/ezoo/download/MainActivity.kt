@@ -787,7 +787,7 @@ private fun UpdateBanner() {
         Text(
             L.t("upd_install"),
             color = Ui.Violet, fontWeight = FontWeight.ExtraBold, fontSize = 14.sp,
-            modifier = Modifier.clip(RoundedCornerShape(10.dp)).background(Color.White).clickable { Updater.install(ctx, s.apk, s.version) }
+            modifier = Modifier.clip(RoundedCornerShape(10.dp)).background(Color.White).clickable { Updater.install(ctx, s.apk, s.version, s.sha256) }
                 .padding(horizontal = 12.dp, vertical = 6.dp),
         )
     }

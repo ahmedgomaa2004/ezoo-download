@@ -40,6 +40,9 @@ android {
                 storePassword = System.getenv("EZOO_RELEASE_STORE_PASSWORD")
                 keyAlias = System.getenv("EZOO_RELEASE_KEY_ALIAS")
                 keyPassword = System.getenv("EZOO_RELEASE_KEY_PASSWORD")
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
         if (testKey != null) {
@@ -48,6 +51,9 @@ android {
                 storePassword = "android"
                 keyAlias = "ezoo-test"
                 keyPassword = "android"
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }
@@ -114,4 +120,5 @@ dependencies {
     implementation("androidx.webkit:webkit:1.13.0")
     // a page in the phone's own browser, inside the app (sites that refuse an app's page view)
     implementation("androidx.browser:browser:1.8.0")
+    testImplementation("junit:junit:4.13.2")
 }

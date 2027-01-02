@@ -200,6 +200,16 @@ pub async fn download(client: &reqwest::Client, r: &Release, dir: &Path) -> anyh
     download_with_progress(client, r, dir, &|_, _| {}).await
 }
 
+fn download_file_name(r: &Release) -> String {
+    let ver = r.version.trim_start_matches('v');
+    let path_part = r.url.split(['?', '#']).next().unwrap_or("");
+    if path_part.to_ascii_lowercase().ends_with(".apk") {
+        format!("EzooDownload-Android-{ver}.apk")
+    } else {
+        format!("EzooDownload-Setup-{ver}.exe")
+    }
+}
+
 /// `download`, telling `progress(bytes so far, total)` while it goes.
 pub async fn download_with_progress(
     client: &reqwest::Client,
@@ -208,7 +218,7 @@ pub async fn download_with_progress(
     progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
 ) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let dest = dir.join(format!("EzooDownload-Setup-{}.exe", r.version.trim_start_matches('v')));
+    let dest = dir.join(download_file_name(r));
     if dest.exists() {
         if file_sha256(&dest)?.eq_ignore_ascii_case(&r.sha256) {
             return Ok(dest);
@@ -307,6 +317,14 @@ mod tests {
         assert_eq!(sha, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         let r = parse(&format!("\u{feff}{{\"version\":\"1.0.1\",\"sha256\":\"{sha}\"}}")).unwrap();
         assert_eq!(r.setup_url(), format!("https://github.com/{REPO}/releases/download/v1.0.1/{SETUP_NAME}"));
+        assert_eq!(download_file_name(&r), "EzooDownload-Setup-1.0.1.exe");
+        let apk_rel = Release {
+            version: "1.0.14".into(),
+            url: format!("https://github.com/{REPO}/releases/download/v1.0.14/EzooDownload-Android.apk"),
+            sha256: sha.clone(),
+            sig: String::new(),
+        };
+        assert_eq!(download_file_name(&apk_rel), "EzooDownload-Android-1.0.14.apk");
         let r2 = parse(&format!("{{\"version\":\"1.0.1\",\"url\":\"https://example.invalid/setup\",\"sha256\":\"{sha}\"}}")).unwrap();
         assert!(r2.setup_url().starts_with("https://github.com/"));
         assert!(parse("{\"version\":\"1.0.1\",\"sha256\":\"zz\"}").is_err());

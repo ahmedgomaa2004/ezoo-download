@@ -6,6 +6,18 @@ use std::path::{Path, PathBuf};
 /// Extension used while a file is still downloading.
 pub const PART_EXT: &str = "sgpart";
 
+/// Maximum UTF-8 byte length kept for a sanitized file name.
+/// Leaves ample headroom under POSIX/Android `NAME_MAX` (255 bytes) for
+/// `unique_name` suffixes (` (9999)`), temp prefixes (`{id}-` / `.`), and
+/// temp suffixes (`.audio.sgparts`, `.video.sgpart`, `.sgpart`), while also
+/// staying well within Windows 255 UTF-16 code unit limits.
+pub const MAX_NAME_BYTES: usize = 180;
+
+/// Maximum UTF-8 byte length treated as a file extension when truncating.
+/// Prevents a dot inside a long title without a real extension from forcing
+/// the stem to collapse to 1 character while keeping an oversized "extension".
+const MAX_EXT_BYTES: usize = 24;
+
 /// Read the file name out of a `Content-Disposition` header.
 /// Handles both `filename="a.zip"` and RFC 5987 `filename*=UTF-8''a%20b.zip`.
 pub fn from_content_disposition(value: &str) -> Option<String> {
@@ -79,20 +91,42 @@ pub fn sanitize(name: &str) -> String {
     } else {
         out
     };
-    truncate_keep_ext(&out, 180)
+    truncate_keep_ext(&out, MAX_NAME_BYTES)
 }
 
-fn truncate_keep_ext(name: &str, max_chars: usize) -> String {
-    if name.chars().count() <= max_chars {
+/// Return the longest valid UTF-8 prefix of `s` whose byte length is at most `max_bytes`.
+pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn is_preservable_ext(ext: &str) -> bool {
+    !ext.is_empty() && ext.len() <= MAX_EXT_BYTES && !ext.chars().any(char::is_whitespace)
+}
+
+fn truncate_keep_ext(name: &str, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
         return name.to_string();
     }
     let (stem, ext) = split_ext(name);
-    let keep = max_chars.saturating_sub(ext.chars().count() + 1).max(1);
-    let stem: String = stem.chars().take(keep).collect();
-    if ext.is_empty() {
-        stem
+    if is_preservable_ext(ext) && ext.len() + 2 <= max_bytes {
+        let budget = max_bytes - ext.len() - 1;
+        let kept = truncate_utf8(stem, budget).trim_end_matches(['.', ' ']);
+        let kept = if kept.is_empty() { "_" } else { kept };
+        format!("{kept}.{ext}")
     } else {
-        format!("{stem}.{ext}")
+        let kept = truncate_utf8(name, max_bytes).trim_end_matches(['.', ' ']);
+        if kept.is_empty() {
+            "download".into()
+        } else {
+            kept.to_string()
+        }
     }
 }
 
@@ -132,7 +166,10 @@ pub fn ensure_extension(name: String, content_type: Option<&str>) -> String {
         "application/zip" | "application/x-zip-compressed" => "zip",
         "application/x-rar-compressed" | "application/vnd.rar" => "rar",
         "application/x-7z-compressed" => "7z",
-        "application/x-msdownload" | "application/vnd.microsoft.portable-executable" => "exe",
+        "application/x-msdownload"
+        | "application/vnd.microsoft.portable-executable"
+        | "application/x-dosexec"
+        | "application/x-msdos-program" => "exe",
         "application/x-msi" => "msi",
         "application/vnd.android.package-archive" => "apk",
         "application/x-iso9660-image" => "iso",
@@ -145,7 +182,14 @@ pub fn ensure_extension(name: String, content_type: Option<&str>) -> String {
     if ext.is_empty() {
         name
     } else {
-        format!("{name}.{ext}")
+        let budget = MAX_NAME_BYTES.saturating_sub(ext.len() + 1);
+        let stem = if name.len() > budget {
+            let t = truncate_utf8(&name, budget).trim_end_matches(['.', ' ']);
+            if t.is_empty() { "download" } else { t }
+        } else {
+            &name
+        };
+        format!("{stem}.{ext}")
     }
 }
 
@@ -159,11 +203,27 @@ pub fn unique_name(dir: &Path, name: &str) -> String {
         return name.to_string();
     }
     let (stem, ext) = split_ext(name);
+    let keep_ext = is_preservable_ext(ext);
     for i in 1..10_000 {
-        let candidate = if ext.is_empty() {
-            format!("{stem} ({i})")
+        let suffix = format!(" ({i})");
+        let candidate = if keep_ext {
+            let budget = MAX_NAME_BYTES.saturating_sub(suffix.len() + ext.len() + 1);
+            let kept = if stem.len() > budget {
+                let t = truncate_utf8(stem, budget).trim_end_matches(['.', ' ']);
+                if t.is_empty() { "_" } else { t }
+            } else {
+                stem
+            };
+            format!("{kept}{suffix}.{ext}")
         } else {
-            format!("{stem} ({i}).{ext}")
+            let budget = MAX_NAME_BYTES.saturating_sub(suffix.len());
+            let kept = if name.len() > budget {
+                let t = truncate_utf8(name, budget).trim_end_matches(['.', ' ']);
+                if t.is_empty() { "download" } else { t }
+            } else {
+                name
+            };
+            format!("{kept}{suffix}")
         };
         if !taken(&candidate) {
             return candidate;
@@ -217,5 +277,54 @@ mod tests {
         assert_eq!(split_ext(".hidden"), (".hidden", ""));
         assert_eq!(ensure_extension("video".into(), Some("video/mp4; x=y")), "video.mp4");
         assert_eq!(ensure_extension("a.bin".into(), Some("video/mp4")), "a.bin");
+        assert_eq!(ensure_extension("setup.exe".into(), Some("application/octet-stream")), "setup.exe");
+        assert_eq!(ensure_extension("installer".into(), Some("application/x-msdownload")), "installer.exe");
+        assert_eq!(ensure_extension("installer".into(), Some("application/x-dosexec")), "installer.exe");
+        assert_eq!(ensure_extension("raw".into(), Some("application/octet-stream")), "raw");
+    }
+
+    #[test]
+    fn multibyte_utf8_names_stay_within_name_max_issue_96() {
+        // 200 Arabic chars = 400 UTF-8 bytes; previously kept 180 chars (360 bytes),
+        // which fails on Android/Linux (NAME_MAX = 255 bytes) with ENAMETOOLONG.
+        let arabic = format!("{}.mp4", "م".repeat(200));
+        let clean = sanitize(&arabic);
+        assert!(clean.len() <= MAX_NAME_BYTES, "got {} bytes", clean.len());
+        assert!(clean.ends_with(".mp4"));
+        assert!(clean.len() + ".audio.sgparts".len() + 12 <= 255);
+
+        // 4-byte emoji characters must truncate on char boundaries.
+        let emoji = format!("{}.exe", "🔥".repeat(100));
+        let clean_emoji = sanitize(&emoji);
+        assert!(clean_emoji.len() <= MAX_NAME_BYTES);
+        assert!(clean_emoji.ends_with(".exe"));
+
+        // Long title containing a period followed by words (not a real extension).
+        let sentence = format!("مقدمة. {}", "شرح طويل جدا ".repeat(30));
+        let clean_sentence = sanitize(&sentence);
+        assert!(clean_sentence.len() <= MAX_NAME_BYTES);
+
+        // Oversized bogus extension after a dot must also be capped.
+        let bogus_ext = format!("a.{}", "x".repeat(300));
+        let clean_bogus = sanitize(&bogus_ext);
+        assert!(clean_bogus.len() <= MAX_NAME_BYTES);
+
+        // ensure_extension on an already maxed-out Arabic stem must still respect MAX_NAME_BYTES.
+        let maxed = sanitize(&"ا".repeat(200));
+        assert_eq!(maxed.len(), MAX_NAME_BYTES);
+        let with_ext = ensure_extension(maxed, Some("video/mp4"));
+        assert!(with_ext.len() <= MAX_NAME_BYTES);
+        assert!(with_ext.ends_with(".mp4"));
+
+        // unique_name on a colliding maxed-out Arabic filename must also stay within MAX_NAME_BYTES.
+        let dir = std::env::temp_dir().join(format!("ezoo-fname-96-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(&clean), b"x").unwrap();
+        let next = unique_name(&dir, &clean);
+        assert_ne!(next, clean);
+        assert!(next.len() <= MAX_NAME_BYTES, "got {} bytes", next.len());
+        assert!(next.ends_with(" (1).mp4"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
