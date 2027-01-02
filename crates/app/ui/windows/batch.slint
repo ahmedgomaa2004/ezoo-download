@@ -1,0 +1,288 @@
+import { Button, LineEdit, SpinBox, ComboBox, TextEdit } from "std-widgets.slint";
+import { Theme, ThemedWindow, HRow, CheckBox } from "../common.slint";
+import { TabButton } from "tab_button.slint";
+
+export component BatchDialog inherits ThemedWindow {
+    // set for a moment so the window comes in front of the browser
+    in property <bool> front;
+    always-on-top: root.front;
+    title: @tr("Add batch download");
+    preferred-width: 640px;
+    preferred-height: 520px;
+
+    // 0: list of links, 1: address with a * pattern
+    in-out property <int> mode: 0;
+    in-out property <string> links;
+    in-out property <string> folder;
+    in property <[string]> queue-names: ["Main queue"];
+    in-out property <int> queue-index: 0;
+    in-out property <bool> start-now: true;
+    in property <string> message;
+    // pattern
+    in-out property <string> pattern;
+    in-out property <bool> letters;
+    in-out property <string> from-text: "1";
+    in-out property <string> to-text: "10";
+    in-out property <int> wildcard-size: 1;
+    in-out property <string> user;
+    in-out property <string> password;
+    in property <string> preview;
+
+    callback paste();
+    callback browse();
+    callback pattern-changed();
+    callback ok();
+    callback cancel();
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 8px;
+        HRow {
+            spacing: 2px;
+            TabButton {
+                text: @tr("List of links");
+                active: root.mode == 0;
+                clicked => {
+                    root.mode = 0;
+                }
+            }
+            TabButton {
+                text: @tr("Address with a pattern (*)");
+                active: root.mode == 1;
+                clicked => {
+                    root.mode = 1;
+                    root.pattern-changed();
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+        }
+        if root.mode == 0: VerticalLayout {
+            spacing: 8px;
+            vertical-stretch: 1;
+            Text {
+                horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                text: @tr("Paste the links, one per line. They download one after another in the queue you choose.");
+                wrap: word-wrap;
+                color: Theme.text;
+            }
+            TextEdit {
+                text <=> root.links;
+                vertical-stretch: 1;
+                min-height: 200px;
+                font-size: 12px * Theme.font-scale;
+            }
+            HRow {
+                spacing: 6px;
+                Button {
+                    text: @tr("Paste from clipboard");
+                    clicked => {
+                        root.paste();
+                    }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+        if root.mode == 1: VerticalLayout {
+            spacing: 8px;
+            vertical-stretch: 1;
+            Text {
+                horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                text: @tr("Type an address with a * where the number (or letter) goes, for example\nhttps://www.site.com/pictures/img*.jpg");
+                wrap: word-wrap;
+                color: Theme.text;
+            }
+            LineEdit {
+                text <=> root.pattern;
+                placeholder-text: @tr("https://www.site.com/pictures/img*.jpg");
+                edited(t) => {
+                    root.pattern-changed();
+                }
+            }
+            HRow {
+                spacing: 16px;
+                CheckBox {
+                    text: @tr("Letters (a-z) instead of numbers");
+                    checked <=> root.letters;
+                    toggled => {
+                        root.pattern-changed();
+                    }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+            }
+            HRow {
+                spacing: 8px;
+                Text {
+                    horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                    text: @tr("From");
+                    vertical-alignment: center;
+                    color: Theme.text;
+                }
+                LineEdit {
+                    width: 80px;
+                    text <=> root.from-text;
+                    edited(t) => {
+                        root.pattern-changed();
+                    }
+                }
+                Text {
+                    horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                    text: @tr("To");
+                    vertical-alignment: center;
+                    color: Theme.text;
+                }
+                LineEdit {
+                    width: 80px;
+                    text <=> root.to-text;
+                    edited(t) => {
+                        root.pattern-changed();
+                    }
+                }
+                Text {
+                    horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                    text: @tr("Wildcard size");
+                    vertical-alignment: center;
+                    color: Theme.text;
+                }
+                SpinBox {
+                    width: 90px;
+                    minimum: 1;
+                    maximum: 10;
+                    value <=> root.wildcard-size;
+                    edited(v) => {
+                        root.pattern-changed();
+                    }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+            }
+            Text {
+                horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                text: @tr("Wildcard size 3 makes 001, 002 … 010.");
+                color: Theme.muted;
+                font-size: 11px * Theme.font-scale;
+            }
+            HRow {
+                spacing: 8px;
+                Text {
+                    horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                    text: @tr("Login");
+                    vertical-alignment: center;
+                    color: Theme.text;
+                }
+                LineEdit {
+                    text <=> root.user;
+                    placeholder-text: @tr("optional");
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                    text: @tr("Password");
+                    vertical-alignment: center;
+                    color: Theme.text;
+                }
+                LineEdit {
+                    text <=> root.password;
+                    input-type: InputType.password;
+                    horizontal-stretch: 1;
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                min-height: 80px;
+                background: Theme.panel;
+                border-width: 1px;
+                border-color: Theme.line;
+                Text {
+                    horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                    x: 8px;
+                    y: 6px;
+                    width: parent.width - 16px;
+                    text: root.preview;
+                    font-size: 11px * Theme.font-scale;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        GridLayout {
+            spacing: 8px;
+            Text {
+                col: Theme.rtl ? 1 : 0;
+                row: 0;
+                horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                text: @tr("Queue");
+                vertical-alignment: center;
+                color: Theme.text;
+            }
+            HRow {
+                col: Theme.rtl ? 0 : 1;
+                row: 0;
+                ComboBox {
+                    model: root.queue-names;
+                    current-index <=> root.queue-index;
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+            }
+            Text {
+                col: Theme.rtl ? 1 : 0;
+                row: 1;
+                horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                text: @tr("Save all to");
+                vertical-alignment: center;
+                color: Theme.text;
+            }
+            HRow {
+                col: Theme.rtl ? 0 : 1;
+                row: 1;
+                spacing: 6px;
+                LineEdit {
+                    text <=> root.folder;
+                    placeholder-text: @tr("automatic (by file type)");
+                    horizontal-stretch: 1;
+                }
+                Button {
+                    text: "…";
+                    clicked => {
+                        root.browse();
+                    }
+                }
+            }
+        }
+        CheckBox {
+            text: @tr("Start the queue now");
+            checked <=> root.start-now;
+        }
+        HRow {
+            spacing: 8px;
+            Text {
+                horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                text: root.message;
+                color: Theme.err;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            Button {
+                text: @tr("Add");
+                primary: true;
+                clicked => {
+                    root.ok();
+                }
+            }
+            Button {
+                text: @tr("Cancel");
+                clicked => {
+                    root.cancel();
+                }
+            }
+        }
+    }
+}
