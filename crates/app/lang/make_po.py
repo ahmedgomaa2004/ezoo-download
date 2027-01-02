@@ -10,16 +10,17 @@ sys.path.insert(0, here)
 from ar_ui import AR
 
 ui_dir = os.path.join(here, "..", "ui")
-dialogs_dir = os.path.join(ui_dir, "dialogs")
 slint_files = [
     os.path.join(ui_dir, "common.slint"),
     os.path.join(ui_dir, "app.slint"),
     os.path.join(ui_dir, "dialogs.slint"),
 ]
-if os.path.isdir(dialogs_dir):
-    for name in sorted(os.listdir(dialogs_dir)):
-        if name.endswith(".slint"):
-            slint_files.append(os.path.join(dialogs_dir, name))
+for sub in ("windows", "dialogs"):
+    sub_dir = os.path.join(ui_dir, sub)
+    if os.path.isdir(sub_dir):
+        for name in sorted(os.listdir(sub_dir)):
+            if name.endswith(".slint"):
+                slint_files.append(os.path.join(sub_dir, name))
 
 texts = []
 for path_in in slint_files:

@@ -1,0 +1,202 @@
+import { Button } from "std-widgets.slint";
+import { Theme, ThemedWindow, BigTypeIcon, HRow, CheckBox } from "../common.slint";
+
+// The finished file's icon with "Drag me" under it: pulled with the mouse,
+// the file goes where it is let go (the desktop, a folder, a chat, an
+// editor…) as a copy; the file itself stays where it is.
+component DragFile inherits Rectangle {
+    in property <string> kind;
+    in property <string> ext;
+    callback drag-out();
+    property <bool> gone;
+    min-width: max(72px, col.min-width);
+    min-height: col.min-height;
+    border-radius: 6px;
+    background: ta.pressed ? Theme.select : ta.has-hover ? Theme.hover : transparent;
+    border-width: ta.has-hover ? 1px : 0px;
+    border-color: Theme.select-line;
+    col := VerticalLayout {
+        padding: 6px;
+        spacing: 4px;
+        alignment: start;
+        BigTypeIcon {
+            kind: root.kind;
+            ext: root.ext;
+        }
+        HRow {
+            alignment: center;
+            spacing: 4px;
+            // arrows to all four sides: "pull me"
+            Rectangle {
+                width: 14px;
+                height: 14px;
+                Path {
+                    width: 14px;
+                    height: 14px;
+                    viewbox-width: 14;
+                    viewbox-height: 14;
+                    stroke: Theme.accent;
+                    stroke-width: 1.4px;
+                    fill: transparent;
+                    commands: "M 7 1 L 7 13 M 1 7 L 13 7 M 5 3 L 7 1 L 9 3 M 5 11 L 7 13 L 9 11 M 3 5 L 1 7 L 3 9 M 11 5 L 13 7 L 11 9";
+                }
+            }
+            Text {
+                text: @tr("Drag me");
+                font-size: 11px * Theme.font-scale;
+                color: Theme.accent;
+                vertical-alignment: center;
+            }
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.grab;
+        pointer-event(ev) => {
+            if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                root.gone = false;
+            }
+        }
+        moved => {
+            if (self.pressed && !root.gone && (abs(self.mouse-x - self.pressed-x) > 6px || abs(self.mouse-y - self.pressed-y) > 6px)) {
+                root.gone = true;
+                root.drag-out();
+            }
+        }
+    }
+}
+
+export component CompleteDialog inherits ThemedWindow {
+    // set for a moment so the window comes in front of the browser
+    in property <bool> front;
+    always-on-top: root.front;
+    title: @tr("Download complete");
+    preferred-width: 540px;
+
+    in property <string> name;
+    in property <string> size;
+    in property <string> path;
+    in property <string> url;
+    in property <string> kind: "general";
+    in property <string> ext;
+    in-out property <bool> dont-show;
+
+    callback open-file();
+    callback open-with();
+    callback open-folder();
+    callback close-window();
+    // the file pulled out of the window (onto the desktop, a folder, a chat…)
+    callback drag-out();
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        GridLayout {
+            // a row that reads from right to left in Arabic (wrapped text needs a grid)
+            spacing: 16px;
+            DragFile {
+                col: Theme.rtl ? 1 : 0;
+                row: 0;
+                kind: root.kind;
+                ext: root.ext;
+                drag-out => {
+                    root.drag-out();
+                }
+            }
+            VerticalLayout {
+                col: Theme.rtl ? 0 : 1;
+                row: 0;
+                spacing: 6px;
+                horizontal-stretch: 1;
+                Text {
+                    horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                    text: @tr("Download complete");
+                    font-size: 15px * Theme.font-scale;
+                    font-weight: 700;
+                    color: Theme.ok;
+                }
+                GridLayout {
+                    spacing: 6px;
+                    Text {
+                        col: Theme.rtl ? 1 : 0;
+                        row: 0;
+                        horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                        text: @tr("Address");
+                        color: Theme.muted;
+                    }
+                    Text {
+                        // a long name is cut ("…"), it never makes the window wider
+                        min-width: 0px;
+                        col: Theme.rtl ? 0 : 1;
+                        row: 0;
+                        horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                        text: root.url;
+                        overflow: elide;
+                        font-size: 11px * Theme.font-scale;
+                        color: Theme.accent;
+                    }
+                    Text {
+                        col: Theme.rtl ? 1 : 0;
+                        row: 1;
+                        horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                        text: @tr("File size");
+                        color: Theme.muted;
+                    }
+                    Text {
+                        col: Theme.rtl ? 0 : 1;
+                        row: 1;
+                        horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                        text: root.size;
+                        color: Theme.text;
+                    }
+                    Text {
+                        col: Theme.rtl ? 1 : 0;
+                        row: 2;
+                        horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                        text: @tr("Saved as");
+                        color: Theme.muted;
+                    }
+                    Text {
+                        col: Theme.rtl ? 0 : 1;
+                        row: 2;
+                        horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                        text: root.path;
+                        wrap: word-wrap;
+                        font-size: 11px * Theme.font-scale;
+                        color: Theme.text;
+                    }
+                }
+            }
+        }
+        HRow {
+            spacing: 8px;
+            CheckBox {
+                text: @tr("Don't show this again");
+                checked <=> root.dont-show;
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+            Button {
+                text: @tr("Open");
+                primary: true;
+                clicked => {
+                    root.open-file();
+                }
+            }
+            // no "Open with…" here: picked by mistake it changes which
+            // program opens this kind of file (still in the list's menu)
+            Button {
+                text: @tr("Open folder");
+                clicked => {
+                    root.open-folder();
+                }
+            }
+            Button {
+                text: @tr("Close");
+                clicked => {
+                    root.close-window();
+                }
+            }
+        }
+    }
+}

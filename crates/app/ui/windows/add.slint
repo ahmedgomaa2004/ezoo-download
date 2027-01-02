@@ -1,0 +1,401 @@
+import { Button, LineEdit, SpinBox, ComboBox } from "std-widgets.slint";
+import { Theme, ThemedWindow, BigTypeIcon, Glyph, HRow, CheckBox } from "../common.slint";
+
+// ------------------------------------------------------------------ dialogs
+
+// "Download File Info" – shown for every new download.
+export component AddDialog inherits ThemedWindow {
+    // set for a moment so the window comes in front of the browser
+    in property <bool> front;
+    always-on-top: root.front;
+    title: @tr("Download File Info");
+    preferred-width: 640px;
+    min-width: 540px;
+
+    in-out property <string> url;
+    // full path: folder + file name
+    in-out property <string> save-as;
+    in-out property <string> description;
+    in-out property <string> checksum;
+    in-out property <int> connections: 32;
+    in-out property <int> category-index: 0;
+    in-out property <bool> remember-path;
+    in property <string> category-name: "General";
+    in property <string> kind: "general";
+    in property <string> ext;
+    in property <string> size-text;
+    in property <string> info;
+    in property <bool> probing;
+    in property <bool> info-error;
+    in property <[string]> queue-names: ["Main queue"];
+    in-out property <int> queue-index: 0;
+    in property <[string]> category-names: ["General", "Compressed", "Documents", "Music", "Programs", "Video", "Images"];
+    in-out property <bool> use-login;
+    in-out property <string> user;
+    in-out property <string> password;
+    // a warning about the address (web page, duplicate...)
+    in property <string> warning;
+    // the server refused Ezoo Download: offer the browser instead
+    in property <bool> can-use-browser;
+    callback use-browser();
+
+    callback check-url();
+    callback category-changed(int);
+    callback browse();
+    callback start-now();
+    callback later();
+    callback cancel();
+    // the file's name alone (the end of "Save As"), to change it easily
+    pure callback name-of(string) -> string;
+    pure callback with-name(string, string) -> string;
+    // a file of the chosen name is in the folder: the user says what to do
+    // here (no message box over the window)
+    in-out property <string> taken-name;
+    in-out property <bool> taken-start;
+    callback replace-taken();
+    callback number-taken();
+    changed save-as => {
+        if (name-box.text != root.name-of(root.save-as)) {
+            name-box.text = root.name-of(root.save-as);
+        }
+        root.taken-name = "";
+    }
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+        HRow {
+            spacing: 14px;
+            GridLayout {
+                spacing: 8px;
+                horizontal-stretch: 1;
+                Text {
+                    col: Theme.rtl ? 1 : 0;
+                    row: 0;
+                    horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                    text: @tr("URL");
+                    vertical-alignment: center;
+                    color: Theme.text;
+                }
+                HRow {
+                    col: Theme.rtl ? 0 : 1;
+                    row: 0;
+                    spacing: 6px;
+                    LineEdit {
+                        text <=> root.url;
+                        placeholder-text: @tr("https://example.com/file");
+                        horizontal-stretch: 1;
+                        accepted(t) => {
+                            root.check-url();
+                        }
+                    }
+                    Button {
+                        text: @tr("Check");
+                        clicked => {
+                            root.check-url();
+                        }
+                    }
+                }
+                Text {
+                    col: Theme.rtl ? 1 : 0;
+                    row: 1;
+                    horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                    text: @tr("Category");
+                    vertical-alignment: center;
+                    color: Theme.text;
+                }
+                HRow {
+                    col: Theme.rtl ? 0 : 1;
+                    row: 1;
+                    ComboBox {
+                        width: 200px;
+                        model: root.category-names;
+                        current-index <=> root.category-index;
+                        selected(v) => {
+                            root.category-changed(root.category-index);
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                }
+                Text {
+                    col: Theme.rtl ? 1 : 0;
+                    row: 2;
+                    horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                    text: @tr("File name");
+                    vertical-alignment: center;
+                    color: Theme.text;
+                }
+                name-box := LineEdit {
+                    col: Theme.rtl ? 0 : 1;
+                    row: 2;
+                    placeholder-text: @tr("The name the file gets");
+                    init => {
+                        self.text = root.name-of(root.save-as);
+                    }
+                    edited(t) => {
+                        root.save-as = root.with-name(root.save-as, t);
+                        if (self.text != root.name-of(root.save-as)) {
+                            self.text = root.name-of(root.save-as);
+                        }
+                    }
+                }
+                Text {
+                    col: Theme.rtl ? 1 : 0;
+                    row: 3;
+                    horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                    text: @tr("Save As");
+                    vertical-alignment: center;
+                    color: Theme.text;
+                }
+                HRow {
+                    col: Theme.rtl ? 0 : 1;
+                    row: 3;
+                    spacing: 6px;
+                    LineEdit {
+                        text <=> root.save-as;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "…";
+                        clicked => {
+                            root.browse();
+                        }
+                    }
+                }
+                Rectangle {
+                    col: Theme.rtl ? 1 : 0;
+                    row: 4;
+                }
+                CheckBox {
+                    col: Theme.rtl ? 0 : 1;
+                    row: 4;
+                    text: @tr("Remember this path for \"{}\" category", root.category-name);
+                    checked <=> root.remember-path;
+                }
+                Text {
+                    col: Theme.rtl ? 1 : 0;
+                    row: 5;
+                    horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                    text: @tr("Description");
+                    vertical-alignment: center;
+                    color: Theme.text;
+                }
+                LineEdit {
+                    col: Theme.rtl ? 0 : 1;
+                    row: 5;
+                    text <=> root.description;
+                    placeholder-text: @tr("optional note");
+                }
+                Text {
+                    col: Theme.rtl ? 1 : 0;
+                    row: 6;
+                    horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                    text: @tr("Checksum");
+                    vertical-alignment: center;
+                    color: Theme.text;
+                }
+                LineEdit {
+                    col: Theme.rtl ? 0 : 1;
+                    row: 6;
+                    text <=> root.checksum;
+                    placeholder-text: @tr("MD5 / SHA-1 / SHA-256 (optional)");
+                }
+            }
+            VerticalLayout {
+                width: 110px;
+                spacing: 6px;
+                alignment: start;
+                padding-top: 4px;
+                BigTypeIcon {
+                    kind: root.kind;
+                    ext: root.ext;
+                }
+                Text {
+                    text: root.size-text;
+                    horizontal-alignment: center;
+                    font-size: 12px * Theme.font-scale;
+                    font-weight: 600;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        HRow {
+            spacing: 8px;
+            CheckBox {
+                text: @tr("Use authorization");
+                checked <=> root.use-login;
+            }
+            if root.use-login: Text {
+                horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                text: @tr("Login");
+                vertical-alignment: center;
+                color: Theme.text;
+            }
+            if root.use-login: LineEdit {
+                text <=> root.user;
+                horizontal-stretch: 1;
+            }
+            if root.use-login: Text {
+                horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                text: @tr("Password");
+                vertical-alignment: center;
+                color: Theme.text;
+            }
+            if root.use-login: LineEdit {
+                text <=> root.password;
+                input-type: InputType.password;
+                horizontal-stretch: 1;
+            }
+            if !root.use-login: Rectangle {
+                horizontal-stretch: 1;
+            }
+        }
+        if root.warning != "": GridLayout {
+            // a row that reads from right to left in Arabic (wrapped text needs a grid)
+            spacing: 6px;
+            Glyph {
+                col: Theme.rtl ? 1 : 0;
+                row: 0;
+                kind: "warn";
+            }
+            Text {
+                col: Theme.rtl ? 0 : 1;
+                row: 0;
+                horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                text: root.warning;
+                color: Theme.warn;
+                wrap: word-wrap;
+                font-size: 12px * Theme.font-scale;
+                horizontal-stretch: 1;
+            }
+        }
+        if root.taken-name != "": Rectangle {
+            border-width: 1px;
+            border-color: Theme.warn;
+            background: Theme.panel;
+            VerticalLayout {
+                padding: 8px;
+                spacing: 6px;
+                GridLayout {
+                    spacing: 6px;
+                    Glyph {
+                        col: Theme.rtl ? 1 : 0;
+                        row: 0;
+                        kind: "warn";
+                    }
+                    Text {
+                        col: Theme.rtl ? 0 : 1;
+                        row: 0;
+                        horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                        text: @tr("A file named \"{}\" is already in this folder. Replace it, save the new one with a numbered name, or change the name above.", root.taken-name);
+                        color: Theme.text;
+                        wrap: word-wrap;
+                        font-size: 12px * Theme.font-scale;
+                        horizontal-stretch: 1;
+                    }
+                }
+                HRow {
+                    spacing: 8px;
+                    alignment: end;
+                    Button {
+                        text: @tr("Replace it");
+                        clicked => {
+                            root.replace-taken();
+                        }
+                    }
+                    Button {
+                        text: @tr("New name (numbered)");
+                        clicked => {
+                            root.number-taken();
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 32px;
+            border-width: 1px;
+            border-color: root.info-error ? Theme.err : Theme.line;
+            background: Theme.panel;
+            Text {
+                horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                x: 10px;
+                width: parent.width - 20px;
+                height: parent.height;
+                vertical-alignment: center;
+                text: root.probing ? @tr("Checking the address…") : root.info;
+                color: root.info-error ? Theme.err : Theme.muted;
+                overflow: elide;
+                font-size: 12px * Theme.font-scale;
+            }
+        }
+        HRow {
+            spacing: 8px;
+            Text {
+                horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                text: @tr("Connections");
+                vertical-alignment: center;
+                color: Theme.text;
+            }
+            SpinBox {
+                width: 110px;
+                minimum: 1;
+                maximum: 64;
+                value <=> root.connections;
+            }
+            Rectangle {
+                width: 10px;
+            }
+            Text {
+                horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                text: @tr("Queue");
+                vertical-alignment: center;
+                color: Theme.text;
+            }
+            ComboBox {
+                model: root.queue-names;
+                current-index <=> root.queue-index;
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+        }
+        HRow {
+            spacing: 8px;
+            alignment: end;
+            if root.can-use-browser: Button {
+                text: @tr("Download with the browser");
+                clicked => {
+                    root.use-browser();
+                }
+            }
+            if root.can-use-browser: Rectangle {
+                horizontal-stretch: 1;
+            }
+            Button {
+                text: @tr("Download Later");
+                enabled: root.url != "";
+                clicked => {
+                    root.later();
+                }
+            }
+            Button {
+                text: @tr("Start Download");
+                primary: true;
+                enabled: root.url != "";
+                clicked => {
+                    root.start-now();
+                }
+            }
+            Button {
+                text: @tr("Cancel");
+                clicked => {
+                    root.cancel();
+                }
+            }
+        }
+    }
+}
