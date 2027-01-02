@@ -13,7 +13,6 @@ import android.util.Base64
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
-import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -606,7 +605,7 @@ try{new MutationObserver(later).observe(document.documentElement,{childList:true
             notice = Notice(L.t("blob_dl"), null)
             return
         }
-        val name = URLUtil.guessFileName(link, disposition, mime)
+        val name = Files.guessFileName(link, disposition, mime)
         onDownload(
             Adding(
                 link = link,

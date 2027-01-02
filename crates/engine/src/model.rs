@@ -520,7 +520,16 @@ impl DownloadRecord {
             "opus" | "ogg" => "ogg",
             _ => "mp4",
         };
-        format!("{} [{}].{ext}", stem.trim(), clip.label())
+        let suffix = format!(" [{}].{ext}", clip.label());
+        let stem = stem.trim();
+        let budget = crate::filename::MAX_NAME_BYTES.saturating_sub(suffix.len());
+        let kept = if stem.len() > budget {
+            crate::filename::truncate_utf8(stem, budget).trim_end_matches(['.', ' '])
+        } else {
+            stem
+        };
+        let kept = if kept.is_empty() { "video" } else { kept };
+        format!("{kept}{suffix}")
     }
     pub fn request_url(&self) -> &str {
         self.final_url.as_deref().unwrap_or(&self.url)
@@ -637,5 +646,9 @@ mod clip_tests {
         let c = Clip::new(80.0, 225.0, false).unwrap();
         assert_eq!(DownloadRecord::clip_name("Trip [1080p].webm", &c), "Trip [1080p] [01-20 → 03-45].mp4");
         assert_eq!(DownloadRecord::clip_name("Song.mp3", &c), "Song [01-20 → 03-45].mp3");
+        let long_arabic = format!("{}.mp4", "ف".repeat(120));
+        let clipped = DownloadRecord::clip_name(&long_arabic, &c);
+        assert!(clipped.len() <= crate::filename::MAX_NAME_BYTES, "got {} bytes", clipped.len());
+        assert!(clipped.ends_with(" [01-20 → 03-45].mp4"));
     }
 }

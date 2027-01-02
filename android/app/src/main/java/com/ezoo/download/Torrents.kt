@@ -38,7 +38,8 @@ object Torrents {
         if (bytes.size < 20 || bytes.size > 20 * 1024 * 1024 || bytes[0] != 'd'.code.toByte() ||
             !String(bytes, 0, minOf(bytes.size, 1 shl 20), Charsets.ISO_8859_1).contains("4:info")
         ) return null
-        val safe = name.replace(Regex("""[\\/:*?"<>|\u0000-\u001f]"""), "_").let { if (it.endsWith(".torrent", true)) it else "$it.torrent" }
+        val cleaned = name.replace(Regex("""[\\/:*?"<>|\u0000-\u001f]"""), "_").let { if (it.endsWith(".torrent", true)) it else "$it.torrent" }
+        val safe = Files.truncateUtf8KeepExt(cleaned, Files.MAX_NAME_BYTES)
         val dir = File(ctx.cacheDir, "torrents").apply { mkdirs() }
         val f = File(dir, safe)
         f.writeBytes(bytes)

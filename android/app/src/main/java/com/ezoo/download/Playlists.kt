@@ -125,7 +125,10 @@ object Playlists {
     fun defaultFolder(title: String): String =
         File(Engine.folderFor("video.mp4"), safe(title).ifEmpty { "playlist" }).path
 
-    private fun safe(s: String) = s.replace(Regex("""[\\/:*?"<>|\u0000-\u001f]"""), "_").replace(Regex("""\s+"""), " ").trim().take(80)
+    private fun safe(s: String) = Files.truncateUtf8(
+        s.replace(Regex("""[\\/:*?"<>|\u0000-\u001f]"""), "_").replace(Regex("""\s+"""), " ").trim(),
+        120,
+    ).trimEnd('.', ' ')
 
     /** Download these videos of [info] in [quality] into [folder]. */
     fun start(ctx: Context, info: PlaylistInfo, chosen: List<PlEntry>, quality: Int, folder: String) {

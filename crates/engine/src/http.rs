@@ -1032,7 +1032,7 @@ async fn probe_at(
         // the stream gets joined into one .ts video file
         let (stem, ext) = filename::split_ext(&file_name);
         if ext.eq_ignore_ascii_case("m3u8") || ext.is_empty() {
-            file_name = format!("{stem}.ts");
+            file_name = filename::sanitize(&format!("{stem}.ts"));
         }
     } else {
         file_name = filename::ensure_extension(file_name, content_type.as_deref());
