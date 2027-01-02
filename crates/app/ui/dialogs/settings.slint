@@ -94,6 +94,7 @@ export component SettingsDialog inherits ThemedWindow {
     in-out property <int> progress-mode;
     in-out property <int> duplicate-action;
     in-out property <bool> set-file-date;
+    in-out property <bool> open-refused-in-browser;
     in-out property <bool> virus-scan;
     in-out property <string> virus-program;
     in-out property <string> virus-args;
@@ -684,6 +685,10 @@ export component SettingsDialog inherits ThemedWindow {
                     CheckBox {
                         text: @tr("Give finished files the date from the server");
                         checked <=> root.set-file-date;
+                    }
+                    CheckBox {
+                        text: @tr("Open refused links (401/403) in the browser");
+                        checked <=> root.open-refused-in-browser;
                     }
                     Rectangle {
                         height: 1px;

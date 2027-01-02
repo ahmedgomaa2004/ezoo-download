@@ -95,6 +95,7 @@ fn fill(ui: &Ui, d: &SettingsDialog, s: &Settings) {
     d.set_progress_mode(s.progress_mode.min(2) as i32);
     d.set_duplicate_action(s.duplicate_action.min(3) as i32);
     d.set_set_file_date(s.set_file_date);
+    d.set_open_refused_in_browser(s.open_refused_in_browser);
     d.set_virus_scan(s.virus_scan);
     d.set_virus_program(s.virus_program.clone().into());
     d.set_virus_args(s.virus_args.clone().into());
@@ -207,6 +208,7 @@ fn read(ui: &Ui, d: &SettingsDialog, mut s: Settings) -> Result<Settings, String
     s.show_progress_window = s.progress_mode != 2;
     s.duplicate_action = d.get_duplicate_action().clamp(0, 3) as u32;
     s.set_file_date = d.get_set_file_date();
+    s.open_refused_in_browser = d.get_open_refused_in_browser();
     s.virus_scan = d.get_virus_scan();
     s.virus_program = d.get_virus_program().trim().to_string();
     s.virus_args = d.get_virus_args().trim().to_string();

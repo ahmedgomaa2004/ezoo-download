@@ -1608,3 +1608,6 @@ msgstr "إخفاء"
 
 msgid "Automatically remove completed downloads from this queue"
 msgstr "إزالة التحميلات المكتملة تلقائيًا من هذا الطابور"
+
+msgid "Open refused links (401/403) in the browser"
+msgstr "فتح الروابط المرفوضة (401/403) في المتصفح"
