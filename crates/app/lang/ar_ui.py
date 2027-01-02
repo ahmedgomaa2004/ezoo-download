@@ -559,4 +559,5 @@ AR = {
     "Replace it": "استبداله",
     "The name the file gets": "الاسم الذي سيُحفظ به الملف",
     "Oldest first": "الأقدم أولًا",
+    "Open refused links (401/403) in the browser": "فتح الروابط المرفوضة (401/403) في المتصفح",
 }

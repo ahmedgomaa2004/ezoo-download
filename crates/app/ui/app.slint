@@ -1402,14 +1402,21 @@ export component MainWindow inherits ThemedWindow {
                 // only with bigger text (at the usual size the last buttons
                 // are cut in a narrow window, as before)
                 property <bool> small-now: root.toolbar-small || (Theme.font-scale > 1.05 && self.width < self.full-need);
+                property <length> content-w: max(self.width, self.small-now ? self.small-need : self.full-need);
+                property <length> max-scroll: max(0px, self.content-w - self.width);
+                property <length> scroll-x: 0px;
+                property <length> clamped-x: min(max(0px, self.scroll-x), self.max-scroll);
+                property <length> row-x: Theme.rtl ? (self.width - self.content-w + self.clamped-x) : -self.clamped-x;
+                property <bool> can-left: Theme.rtl ? (self.clamped-x < self.max-scroll) : (self.clamped-x > 0px);
+                property <bool> can-right: Theme.rtl ? (self.clamped-x > 0px) : (self.clamped-x < self.max-scroll);
                 // bigger text (Options > Appearance): a taller bar, the names are never cut
                 height: tb.small-now ? 42px : max(64px, 38px + 26px * Theme.font-scale);
                 min-width: 0px;
                 clip: true;
                 background: @linear-gradient(180deg, Theme.toolbar-top 0%, Theme.toolbar-bottom 100%);
                 HRow {
-                    width: max(parent.width, tb.small-now ? tb.small-need : tb.full-need);
-                    x: Theme.rtl ? parent.width - self.width : 0;
+                    width: tb.content-w;
+                    x: tb.row-x;
                     padding: 4px;
                     padding-left: Theme.rtl ? (10px) : (6px);
                     padding-right: Theme.rtl ? (6px) : (10px);
@@ -1508,7 +1515,7 @@ export component MainWindow inherits ThemedWindow {
                         width: tb.small-now ? 34px : max(62px, 62px * Theme.font-scale);
                         clicked => {
                             root.qmenu-start = true;
-                            root.qmenu-x = self.x;
+                            root.qmenu-x = self.x + tb.row-x;
                             queue-menu.show();
                         }
                     }
@@ -1519,7 +1526,7 @@ export component MainWindow inherits ThemedWindow {
                         width: tb.small-now ? 34px : max(62px, 62px * Theme.font-scale);
                         clicked => {
                             root.qmenu-start = false;
-                            root.qmenu-x = self.x;
+                            root.qmenu-x = self.x + tb.row-x;
                             queue-menu.show();
                         }
                     }
@@ -1560,6 +1567,67 @@ export component MainWindow inherits ThemedWindow {
                             edited(t) => {
                                 root.search-changed();
                             }
+                        }
+                    }
+                }
+                // Overflow scroll arrows (issue #76): appear only on edges with hidden buttons
+                if tb.can-left: Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: 20px;
+                    height: parent.height - 1px;
+                    background: tb-left-ta.has-hover ? Theme.hover : Theme.toolbar-top;
+                    Rectangle {
+                        x: parent.width - 1px;
+                        y: 0px;
+                        width: 1px;
+                        height: parent.height;
+                        background: Theme.line;
+                    }
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "◀";
+                        font-size: 10px;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    tb-left-ta := TouchArea {
+                        clicked => {
+                            tb.scroll-x = Theme.rtl
+                                ? min(tb.max-scroll, tb.clamped-x + 180px)
+                                : max(0px, tb.clamped-x - 180px);
+                        }
+                    }
+                }
+                if tb.can-right: Rectangle {
+                    x: parent.width - 20px;
+                    y: 0px;
+                    width: 20px;
+                    height: parent.height - 1px;
+                    background: tb-right-ta.has-hover ? Theme.hover : Theme.toolbar-top;
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: 1px;
+                        height: parent.height;
+                        background: Theme.line;
+                    }
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "▶";
+                        font-size: 10px;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    tb-right-ta := TouchArea {
+                        clicked => {
+                            tb.scroll-x = Theme.rtl
+                                ? max(0px, tb.clamped-x - 180px)
+                                : min(tb.max-scroll, tb.clamped-x + 180px);
                         }
                     }
                 }

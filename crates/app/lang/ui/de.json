@@ -540,5 +540,6 @@
  "New name (numbered)": "Neuer Name (nummeriert)",
  "Replace it": "Ersetzen",
  "The name the file gets": "Der Name der Datei",
- "Oldest first": "Älteste zuerst"
+ "Oldest first": "Älteste zuerst",
+  "Open refused links (401/403) in the browser": "Abgelehnte Links (401/403) im Browser öffnen"
 }

@@ -633,6 +633,22 @@ pub(crate) fn multi_action(ui: &Ui, ids: &[u64], action: &str) {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_refused_respects_opt_in_and_filters() {
+        assert!(!should_relay_refused(false, DownloadKind::Http, 0, Some("HTTP 403"), "https://a/f.zip", false));
+        assert!(should_relay_refused(true, DownloadKind::Http, 0, Some("HTTP 403 Forbidden"), "https://a/f.zip", false));
+        assert!(should_relay_refused(true, DownloadKind::Http, 0, Some("HTTP 401 Unauthorized"), "http://a/f.zip", false));
+        assert!(!should_relay_refused(true, DownloadKind::Http, 1024, Some("HTTP 403"), "https://a/f.zip", false));
+        assert!(!should_relay_refused(true, DownloadKind::Http, 0, Some("HTTP 404"), "https://a/f.zip", false));
+        assert!(!should_relay_refused(true, DownloadKind::Hls, 0, Some("HTTP 403"), "https://a/f.m3u8", false));
+        assert!(!should_relay_refused(true, DownloadKind::Http, 0, Some("HTTP 403"), "https://a/v.mp4", true));
+    }
+}
+
 pub(crate) fn about() {
     ABOUT.with(|a| {
         if let Some(d) = a.borrow().as_ref().and_then(|w| w.upgrade()) {
@@ -760,19 +776,31 @@ thread_local! {
     static RELAYED: RefCell<HashMap<String, (u64, std::time::Instant, u32)>> = RefCell::new(HashMap::new());
 }
 
+fn should_relay_refused(
+    enabled: bool,
+    kind: DownloadKind,
+    downloaded: u64,
+    error: Option<&str>,
+    url: &str,
+    has_source_key: bool,
+) -> bool {
+    if !enabled || kind != DownloadKind::Http || downloaded > 0 || !url.starts_with("http") || has_source_key {
+        return false;
+    }
+    let err = error.unwrap_or_default();
+    err.contains("HTTP 403") || err.contains("HTTP 401")
+}
+
 /// The server refused a download before its first byte (HTTP 403 / 401):
 /// many sites let only the browser in (its sign-in, its exact request).
-/// The first time, the address is opened in the browser: the add-in takes
-/// that download with everything the browser sent and it comes back to this
-/// same download. Refused again: the browser keeps it and downloads it
-/// itself. true = handled (no "failed" sound / message).
+/// Only runs when the user opted in via Options > Downloads (`open_refused_in_browser`,
+/// off by default per issue #76 so batch failures never flood browser tabs).
 fn relay_refused(ui: &Ui, id: u64) -> bool {
+    if !ui.ctx.mgr.settings().open_refused_in_browser {
+        return false;
+    }
     let Some(v) = ui.ctx.mgr.get(id) else { return false };
-    let err = v.error.clone().unwrap_or_default();
-    let refused = err.contains("HTTP 403") || err.contains("HTTP 401");
-    // a site's video (yt-dlp found its link): a fresh link is fetched by the
-    // engine itself, the browser can't help with it
-    if v.kind != DownloadKind::Http || v.downloaded > 0 || !refused || !v.url.starts_with("http") || v.source_key.is_some() {
+    if !should_relay_refused(true, v.kind, v.downloaded, v.error.as_deref(), &v.url, v.source_key.is_some()) {
         return false;
     }
     let times = RELAYED.with(|r| {

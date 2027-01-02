@@ -540,5 +540,6 @@
  "New name (numbered)": "Новое имя (с номером)",
  "Replace it": "Заменить",
  "The name the file gets": "Имя, с которым сохранится файл",
- "Oldest first": "Сначала старые"
+ "Oldest first": "Сначала старые",
+  "Open refused links (401/403) in the browser": "Открывать отклонённые ссылки (401/403) в браузере"
 }

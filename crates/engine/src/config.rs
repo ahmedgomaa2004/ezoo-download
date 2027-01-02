@@ -484,6 +484,10 @@ pub struct Settings {
     /// background update behavior (`Manual` by default in private builds)
     #[serde(default)]
     pub update_policy: UpdatePolicy,
+    /// Automatically open HTTP 401/403 refused downloads in the browser (off by
+    /// default so batch failures never flood browser tabs; issue #76).
+    #[serde(default)]
+    pub open_refused_in_browser: bool,
 }
 
 impl Default for Settings {
@@ -592,6 +596,7 @@ impl Default for Settings {
             api_token: String::new(),
             api_port: 0,
             update_policy: UpdatePolicy::Manual,
+            open_refused_in_browser: false,
         }
     }
 }
@@ -1027,5 +1032,16 @@ mod update_policy_tests {
         custom.remove_completed = false;
         let round: QueueDef = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
         assert!(!round.remove_completed);
+    }
+
+    #[test]
+    fn open_refused_in_browser_defaults_to_false_and_round_trips() {
+        assert!(!Settings::default().open_refused_in_browser);
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.open_refused_in_browser);
+        let mut s = Settings::default();
+        s.open_refused_in_browser = true;
+        let round: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(round.open_refused_in_browser);
     }
 }

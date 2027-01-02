@@ -1605,3 +1605,6 @@ msgstr "Ezoo Download ist kostenlos und werbefrei. Wenn es Ihnen hilft und Sie d
 
 msgid "Hide"
 msgstr "Ausblenden"
+
+msgid "Open refused links (401/403) in the browser"
+msgstr "Abgelehnte Links (401/403) im Browser öffnen"

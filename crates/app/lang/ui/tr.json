@@ -540,5 +540,6 @@
  "New name (numbered)": "Yeni ad (numaralı)",
  "Replace it": "Değiştir",
  "The name the file gets": "Dosyanın alacağı ad",
- "Oldest first": "Önce en eski"
+ "Oldest first": "Önce en eski",
+  "Open refused links (401/403) in the browser": "Reddedilen bağlantıları (401/403) tarayıcıda aç"
 }
